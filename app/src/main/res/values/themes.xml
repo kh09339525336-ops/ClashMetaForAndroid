@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="BootstrapTheme" parent="AppThemeLight" />
+
+    <!-- Rofgha v2 home: always the dark Takht-e Jamshid night theme + dark splash -->
+    <style name="RofghaMainTheme" parent="AppThemeLight">
+        <item name="android:windowBackground">@color/rofgha_window_bg</item>
+    </style>
 </resources>
