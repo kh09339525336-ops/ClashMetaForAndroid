@@ -130,25 +130,21 @@ class MainActivity : BaseActivity<MainDesign>() {
                 onStoppedUi()
             }
             Event.ProfileLoaded -> {
-                when (vpnState) {
-                    MainDesign.ConnectionState.Connected -> {
-                        this@MainActivity.launch {
-                            try {
-                                applyProtocolSelection(selectedProtocol)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Throwable) {
-                            }
-                            restartVerification()
-                        }
+                this@MainActivity.launch {
+                    try {
+                        applyProtocolSelection(selectedProtocol)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                     }
-                    MainDesign.ConnectionState.Connecting,
-                    MainDesign.ConnectionState.Disconnected -> {
-                        if (queryVpnRunning()) {
-                            this@MainActivity.launch { beginVerification() }
+                    when (vpnState) {
+                        MainDesign.ConnectionState.Connected -> restartVerification()
+                        MainDesign.ConnectionState.Connecting,
+                        MainDesign.ConnectionState.Disconnected -> {
+                            if (queryVpnRunning()) beginVerification()
                         }
+                        else -> Unit
                     }
-                    else -> Unit
                 }
             }
             else -> Unit
@@ -310,6 +306,19 @@ class MainActivity : BaseActivity<MainDesign>() {
                 }
 
                 if (isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+                    if (selectedProtocol == MainDesign.Protocol.WarpInWarp ||
+                        selectedProtocol == MainDesign.Protocol.VpnGate
+                    ) {
+                        try {
+                            val failedLanding = withClash {
+                                queryProxyGroup(GROUP_LANDING, ProxySort.Default).now
+                            }
+                            if (failedLanding.isNotBlank()) lastFailedLanding = failedLanding
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                        }
+                    }
                     try {
                         stopClashService()
                     } catch (_: Throwable) {
@@ -353,6 +362,7 @@ class MainActivity : BaseActivity<MainDesign>() {
 
     private suspend fun onVerified(probe: RofghaProbe.ExitInfo, pingMs: Int) {
         vpnState = MainDesign.ConnectionState.Connected
+        lastFailedLanding = null
         sessionStartElapsed = SystemClock.elapsedRealtime()
         design?.setConnected(
             probe.countryCode,
@@ -485,7 +495,18 @@ class MainActivity : BaseActivity<MainDesign>() {
                 val applied = applyProtocolSelection(protocol)
 
                 if (!applied) {
-                    design?.showToast(DesignR.string.rofgha_protocol_unavailable, ToastDuration.Long)
+                    when (vpnState) {
+                        MainDesign.ConnectionState.Disconnected,
+                        MainDesign.ConnectionState.Connecting -> {
+                            // Core not loaded yet (VPN off): remember the choice and apply it on ProfileLoaded.
+                            selectedProtocol = protocol
+                            design?.setProtocolSelected(protocol)
+                        }
+                        else -> design?.showToast(
+                            DesignR.string.rofgha_protocol_unavailable,
+                            ToastDuration.Long
+                        )
+                    }
                     return@launch
                 }
 
@@ -550,7 +571,9 @@ class MainActivity : BaseActivity<MainDesign>() {
                 !proxy.isGroup && proxy.name != GROUP_PROXY
             }
             if (candidates.isEmpty()) return null
-            val best = candidates.firstOrNull { it.delay > 0 } ?: candidates.first()
+            val rotated = candidates.filter { it.name != lastFailedLanding }
+            val pool = if (rotated.isNotEmpty()) rotated else candidates
+            val best = pool.firstOrNull { it.delay > 0 } ?: pool.first()
             return best.name
         }
 
@@ -805,6 +828,7 @@ class MainActivity : BaseActivity<MainDesign>() {
 
     private var lastSawConfig = false
     private var lastSawVerifying = false
+    private var lastFailedLanding: String? = null
 
     // ---------------- Misc ----------------
 

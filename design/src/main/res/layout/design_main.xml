@@ -293,8 +293,8 @@
                             android:orientation="horizontal">
 
                             <TextView
-                                android:layout_width="30dp"
-                                android:layout_height="30dp"
+                                android:layout_width="28dp"
+                                android:layout_height="28dp"
                                 android:background="@drawable/rofgha_circle_cyan"
                                 android:gravity="center"
                                 android:includeFontPadding="false"
@@ -306,7 +306,7 @@
                             <LinearLayout
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
+                                android:layout_marginStart="6dp"
                                 android:layoutDirection="rtl"
                                 android:orientation="vertical">
 
@@ -333,7 +333,7 @@
                                         android:includeFontPadding="false"
                                         android:text="@string/rofgha_speed_zero"
                                         android:textColor="@color/rofgha_white"
-                                        android:textSize="17sp"
+                                        android:textSize="16sp"
                                         android:textStyle="bold" />
 
                                     <TextView
@@ -343,7 +343,7 @@
                                         android:includeFontPadding="false"
                                         android:text="@string/rofgha_speed_unit"
                                         android:textColor="@color/rofgha_muted"
-                                        android:textSize="10sp" />
+                                        android:textSize="9sp" />
                                 </LinearLayout>
                             </LinearLayout>
                         </LinearLayout>
@@ -419,7 +419,7 @@
                                         android:includeFontPadding="false"
                                         android:text="@string/rofgha_speed_zero"
                                         android:textColor="@color/rofgha_white"
-                                        android:textSize="17sp"
+                                        android:textSize="16sp"
                                         android:textStyle="bold" />
 
                                     <TextView
@@ -429,14 +429,14 @@
                                         android:includeFontPadding="false"
                                         android:text="@string/rofgha_speed_unit"
                                         android:textColor="@color/rofgha_muted"
-                                        android:textSize="10sp" />
+                                        android:textSize="9sp" />
                                 </LinearLayout>
                             </LinearLayout>
 
                             <TextView
-                                android:layout_width="30dp"
-                                android:layout_height="30dp"
-                                android:layout_marginStart="8dp"
+                                android:layout_width="28dp"
+                                android:layout_height="28dp"
+                                android:layout_marginStart="6dp"
                                 android:background="@drawable/rofgha_circle_gold"
                                 android:gravity="center"
                                 android:includeFontPadding="false"

@@ -60,7 +60,17 @@ func QueryProxyGroupNames(excludeNotSelectable bool) []string {
 		return []string{}
 	}
 
-	global := tunnel.Proxies()["GLOBAL"].Adapter().(outboundgroup.ProxyGroup)
+	// Defensive: before a profile is loaded (or after reset) the GLOBAL proxy does not exist yet.
+	globalProxy := tunnel.Proxies()["GLOBAL"]
+	if globalProxy == nil {
+		return []string{}
+	}
+
+	global, ok := globalProxy.Adapter().(outboundgroup.ProxyGroup)
+	if !ok || len(global.Providers()) == 0 {
+		return []string{}
+	}
+
 	proxies := global.Providers()[0].Proxies()
 	result := make([]string, 0, len(proxies)+1)
 
