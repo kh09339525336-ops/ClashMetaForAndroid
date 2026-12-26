@@ -287,6 +287,14 @@ class MainActivity : BaseActivity<MainDesign>() {
                 while (isActive && SystemClock.elapsedRealtime() < deadline &&
                     vpnState == MainDesign.ConnectionState.Verifying
                 ) {
+                    // Wait until the background core has actually loaded the profile and started
+                    // the VPN service; otherwise any probe would just measure the direct connection.
+                    if (!queryVpnRunning()) {
+                        attempts++
+                        delay(400L)
+                        continue
+                    }
+
                     val probe = withContext(Dispatchers.IO) { RofghaProbe.probeExitInfo() }
 
                     if (probe != null) {
