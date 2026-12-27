@@ -18,7 +18,6 @@ import com.github.kr328.clash.common.log.Log
 import com.github.kr328.clash.common.util.intent
 import com.github.kr328.clash.core.bridge.Bridge
 import com.github.kr328.clash.core.model.FetchStatus
-import com.github.kr328.clash.core.model.ProxySort
 import com.github.kr328.clash.design.MainDesign
 import com.github.kr328.clash.design.ui.ToastDuration
 import com.github.kr328.clash.remote.StatusClient
@@ -50,6 +49,7 @@ class MainActivity : BaseActivity<MainDesign>() {
     private var vpnState: MainDesign.ConnectionState = MainDesign.ConnectionState.Disconnected
     private var selectedProtocol: MainDesign.Protocol = MainDesign.Protocol.Auto
     private var sessionStartElapsed = 0L
+    private var preferCurrentSelectionOnce = false
 
     private var verificationJob: Job? = null
     private var connectWatchJob: Job? = null
@@ -58,6 +58,19 @@ class MainActivity : BaseActivity<MainDesign>() {
     private var pingJob: Job? = null
     private var protocolJob: Job? = null
 
+    /** Result of one verification window for one protocol candidate. */
+    private enum class VerifyOutcome { Verified, BlockedIran, NoResponse }
+
+    /** Ordered fallback list tried by the ⚡ خودکار chip. */
+    private enum class AutoStage { AmneziaWG, Masque, VpnGate, WarpInWarp }
+
+    /** One selector patch set (main group target + landing group target) to test. */
+    private data class SelectionPlan(
+        val label: String,
+        val mainTarget: String?,
+        val landingTarget: String?
+    )
+
     override suspend fun main() {
         val design = MainDesign(this)
 
@@ -65,6 +78,9 @@ class MainActivity : BaseActivity<MainDesign>() {
 
         design.setDisconnected()
         vpnState = MainDesign.ConnectionState.Disconnected
+
+        selectedProtocol = loadSavedProtocol()
+        design.setProtocolSelected(selectedProtocol)
 
         if (!autoProvisionStarted) {
             autoProvisionStarted = true
@@ -101,7 +117,8 @@ class MainActivity : BaseActivity<MainDesign>() {
                 when {
                     running && vpnState == MainDesign.ConnectionState.Disconnected -> {
                         this@MainActivity.launch {
-                            syncProtocolFromClash()
+                            if (!hasSavedProtocol()) syncProtocolFromClash()
+                            preferCurrentSelectionOnce = true
                             beginVerification()
                         }
                     }
@@ -130,13 +147,9 @@ class MainActivity : BaseActivity<MainDesign>() {
                 onStoppedUi()
             }
             Event.ProfileLoaded -> {
+                // The core just (re)loaded the profile. Nothing is applied blindly any more: the
+                // verification flow patches the selectors itself right before probing them.
                 this@MainActivity.launch {
-                    try {
-                        applyProtocolSelection(selectedProtocol)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                    }
                     when (vpnState) {
                         MainDesign.ConnectionState.Connected -> restartVerification()
                         MainDesign.ConnectionState.Connecting,
@@ -153,6 +166,7 @@ class MainActivity : BaseActivity<MainDesign>() {
 
     private suspend fun onStoppedUi() {
         cancelAllJobs()
+        preferCurrentSelectionOnce = false
         vpnState = MainDesign.ConnectionState.Disconnected
         design?.setDisconnected()
     }
@@ -191,6 +205,7 @@ class MainActivity : BaseActivity<MainDesign>() {
             MainDesign.ConnectionState.Verifying,
             MainDesign.ConnectionState.Connected -> {
                 cancelAllJobs()
+                preferCurrentSelectionOnce = false
                 try {
                     stopClashService()
                 } catch (_: Throwable) {
@@ -211,6 +226,7 @@ class MainActivity : BaseActivity<MainDesign>() {
                 return
             }
 
+            preferCurrentSelectionOnce = false
             vpnState = MainDesign.ConnectionState.Connecting
             design?.setConnecting(selectedProtocol)
 
@@ -276,85 +292,96 @@ class MainActivity : BaseActivity<MainDesign>() {
         cancelLoops()
 
         vpnState = MainDesign.ConnectionState.Verifying
-        design?.setVerifying()
 
+        // Assigned before the first suspension point so two events (ClashStart + ProfileLoaded)
+        // can never start two verification jobs at the same time.
         val job = this@MainActivity.launch {
             try {
-                val deadline = SystemClock.elapsedRealtime() + VERIFY_TIMEOUT_MS
-                var attempts = 0
-                var iranExitSeen = false
+                design?.setVerifying(null)
 
-                while (isActive && SystemClock.elapsedRealtime() < deadline &&
-                    vpnState == MainDesign.ConnectionState.Verifying
+                // Wait until the background core has actually loaded the profile and started
+                // the VPN service; otherwise any probe would just measure the direct connection.
+                val startDeadline = SystemClock.elapsedRealtime() + VERIFY_START_TIMEOUT_MS
+                while (isActive && vpnState == MainDesign.ConnectionState.Verifying &&
+                    SystemClock.elapsedRealtime() < startDeadline && !queryVpnRunning()
                 ) {
-                    // Wait until the background core has actually loaded the profile and started
-                    // the VPN service; otherwise any probe would just measure the direct connection.
-                    if (!queryVpnRunning()) {
-                        attempts++
-                        delay(400L)
-                        continue
+                    delay(250L)
+                }
+                if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return@launch
+
+                val topology = awaitTopology(TOPOLOGY_TIMEOUT_MS)
+                if (topology == null || !topology.isUsable) {
+                    Log.w("Rofgha verify: core groups unavailable (groups=${topology?.groupNames})")
+                    finishVerificationFailed(false)
+                    return@launch
+                }
+
+                var iranBlocked = false
+
+                // Coming back to an already running VPN: first try whatever is selected right now
+                // (4s) before patching anything, so a healthy session is never disturbed.
+                if (preferCurrentSelectionOnce) {
+                    preferCurrentSelectionOnce = false
+                    val quick = verifyWindow(QUICK_CURRENT_WINDOW_MS)
+                    when (quick) {
+                        VerifyOutcome.Verified -> return@launch
+                        VerifyOutcome.BlockedIran -> iranBlocked = true
+                        VerifyOutcome.NoResponse -> Unit
                     }
+                }
 
-                    val probe = withContext(Dispatchers.IO) { RofghaProbe.probeExitInfo() }
-
-                    if (probe != null) {
-                        if (!probe.countryCode.equals("IR", ignoreCase = true)) {
-                            val pingMs = withContext(Dispatchers.IO) {
-                                RofghaProbe.measurePingMs()
-                            } ?: probe.elapsedMs
-                            onVerified(probe, pingMs)
-                            return@launch
-                        } else {
-                            iranExitSeen = true
+                if (selectedProtocol == MainDesign.Protocol.Auto) {
+                    iranBlocked = runAutoCycle(topology) || iranBlocked
+                } else {
+                    val plan = buildExplicitPlan(topology, selectedProtocol)
+                    val applied = plan != null && applySelection(topology, plan)
+                    if (!applied) {
+                        // The active profile has no node for this chip: fall back to ⚡ خودکار
+                        // instead of leaving the user with a dead connection.
+                        Log.w("Rofgha verify: chip ${selectedProtocol.name} has no node in profile -> Auto")
+                        selectedProtocol = MainDesign.Protocol.Auto
+                        saveSelectedProtocol(selectedProtocol)
+                        design?.setProtocolSelected(MainDesign.Protocol.Auto)
+                        design?.showToast(DesignR.string.rofgha_protocol_fallback_auto, ToastDuration.Long)
+                        iranBlocked = runAutoCycle(topology) || iranBlocked
+                    } else {
+                        design?.setVerifyingLabel(plan!!.label)
+                        delay(300L)
+                        when (verifyWindow(EXPLICIT_PROBE_WINDOW_MS)) {
+                            VerifyOutcome.Verified -> return@launch
+                            VerifyOutcome.BlockedIran -> iranBlocked = true
+                            VerifyOutcome.NoResponse -> iranBlocked = false
                         }
                     }
-
-                    attempts++
-                    delay(if (attempts < 3) 800L else 1400L)
                 }
 
                 if (isActive && vpnState == MainDesign.ConnectionState.Verifying) {
-                    if (selectedProtocol == MainDesign.Protocol.WarpInWarp ||
-                        selectedProtocol == MainDesign.Protocol.VpnGate
-                    ) {
-                        try {
-                            val failedLanding = withClash {
-                                queryProxyGroup(GROUP_LANDING, ProxySort.Default).now
-                            }
-                            if (failedLanding.isNotBlank()) lastFailedLanding = failedLanding
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    try {
-                        stopClashService()
-                    } catch (_: Throwable) {
-                    }
-                    vpnState = MainDesign.ConnectionState.Disconnected
-                    design?.setDisconnected()
-                    design?.showToast(
-                        if (iranExitSeen) DesignR.string.rofgha_exit_iran_blocked
-                        else DesignR.string.rofgha_verification_failed,
-                        ToastDuration.Long
-                    )
+                    finishVerificationFailed(iranBlocked)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 Log.w("Verification failed: ${t.message}", t)
                 if (vpnState == MainDesign.ConnectionState.Verifying) {
-                    try {
-                        stopClashService()
-                    } catch (_: Throwable) {
-                    }
-                    vpnState = MainDesign.ConnectionState.Disconnected
-                    design?.setDisconnected()
-                    design?.showToast(DesignR.string.rofgha_verification_failed, ToastDuration.Long)
+                    finishVerificationFailed(false)
                 }
             }
         }
         verificationJob = job
+    }
+
+    private suspend fun finishVerificationFailed(iranBlocked: Boolean) {
+        try {
+            stopClashService()
+        } catch (_: Throwable) {
+        }
+        vpnState = MainDesign.ConnectionState.Disconnected
+        design?.setDisconnected()
+        design?.showToast(
+            if (iranBlocked) DesignR.string.rofgha_exit_iran_blocked
+            else DesignR.string.rofgha_verification_failed,
+            ToastDuration.Long
+        )
     }
 
     private suspend fun restartVerification() {
@@ -369,8 +396,11 @@ class MainActivity : BaseActivity<MainDesign>() {
     }
 
     private suspend fun onVerified(probe: RofghaProbe.ExitInfo, pingMs: Int) {
+        if (vpnState != MainDesign.ConnectionState.Verifying &&
+            vpnState != MainDesign.ConnectionState.Connecting
+        ) return
         vpnState = MainDesign.ConnectionState.Connected
-        lastFailedLanding = null
+        preferCurrentSelectionOnce = false
         sessionStartElapsed = SystemClock.elapsedRealtime()
         design?.setConnected(
             probe.countryCode,
@@ -430,14 +460,19 @@ class MainActivity : BaseActivity<MainDesign>() {
         }
     }
 
+    /**
+     * Native traffic encoding (core/src/main/cpp/bridge_helper.c): the top 2 bits of each
+     * 32-bit half are the unit type and the payload is value × 100 / 1024^type
+     * (so payload = centi-KiB/s, centi-MiB/s, centi-GiB/s for types 1..3).
+     */
     private fun decodeTrafficRate(value: Long): Long {
         val type = (value ushr 30) and 0x3L
         val data = value and 0x3FFFFFFFL
         return when (type) {
             0L -> data
-            1L -> data shl 10
-            2L -> data shl 20
-            else -> data shl 30
+            1L -> (data * 1024L) / 100L
+            2L -> (data * 1024L * 1024L) / 100L
+            else -> (data * 1024L * 1024L * 1024L) / 100L
         }
     }
 
@@ -449,72 +484,86 @@ class MainActivity : BaseActivity<MainDesign>() {
         }
     }
 
-    // ---------------- Protocol chips ----------------
+    // ---------------- Protocol chips & auto fallback ----------------
 
     private suspend fun syncProtocolFromClash() {
-        val detected = try {
-            withClash {
-                val names = queryProxyGroupNames(false)
-                if (GROUP_PROXY !in names) {
-                    null
-                } else {
-                    val proxyNow = queryProxyGroup(GROUP_PROXY, ProxySort.Default).now
-                    val landingNow = if (GROUP_LANDING in names) {
-                        queryProxyGroup(GROUP_LANDING, ProxySort.Default).now
-                    } else {
-                        GROUP_PROXY
-                    }
+        val topology = awaitTopology(3000L) ?: return
+        val main = topology.mainGroup ?: return
+        val mainNow = topology.nowOf(main)
+        if (mainNow.isBlank()) return
 
-                    val chained = landingNow.isNotBlank() &&
-                        landingNow != GROUP_PROXY &&
-                        landingNow != GROUP_LANDING
+        val landingNow = topology.landingNow()
+        val chained = landingNow.isNotBlank() && landingNow != main && landingNow != topology.landingGroup
+        val effective = topology.resolveEffectiveNode()
 
-                    when {
-                        chained && proxyNow.startsWith("AmneziaWG", ignoreCase = true) ->
-                            MainDesign.Protocol.WarpInWarp
-                        chained -> MainDesign.Protocol.VpnGate
-                        proxyNow == GROUP_AUTO -> MainDesign.Protocol.Auto
-                        proxyNow.startsWith("AmneziaWG", ignoreCase = true) ->
-                            MainDesign.Protocol.AmneziaWG
-                        proxyNow.startsWith("MASQUE", ignoreCase = true) ->
-                            MainDesign.Protocol.Masque
-                        else -> MainDesign.Protocol.Auto
-                    }
-                }
+        val detected = when {
+            chained -> if (mainNow == topology.autoGroup || !effective.startsWith("AmneziaWG", true)) {
+                MainDesign.Protocol.VpnGate
+            } else {
+                MainDesign.Protocol.WarpInWarp
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
+            mainNow == topology.autoGroup -> MainDesign.Protocol.Auto
+            effective.startsWith("AmneziaWG", true) -> MainDesign.Protocol.AmneziaWG
+            effective.startsWith("MASQUE", true) -> MainDesign.Protocol.Masque
+            else -> MainDesign.Protocol.Auto
         }
 
-        if (detected != null) {
-            selectedProtocol = detected
-            design?.setProtocolSelected(detected)
-        }
+        selectedProtocol = detected
+        design?.setProtocolSelected(detected)
     }
 
     private suspend fun handleSelectProtocol(protocol: MainDesign.Protocol) {
         if (configUpdateInProgress) return
-        if (protocolJob?.isActive == true) return
+        if (protocolJob?.isActive == true) {
+            protocolJob?.cancel()
+            protocolJob = null
+        }
 
         val job = this@MainActivity.launch {
             try {
-                val applied = applyProtocolSelection(protocol)
+                saveSelectedProtocol(protocol)
 
-                if (!applied) {
-                    when (vpnState) {
-                        MainDesign.ConnectionState.Disconnected,
-                        MainDesign.ConnectionState.Connecting -> {
-                            // Core not loaded yet (VPN off): remember the choice and apply it on ProfileLoaded.
-                            selectedProtocol = protocol
-                            design?.setProtocolSelected(protocol)
-                        }
-                        else -> design?.showToast(
-                            DesignR.string.rofgha_protocol_unavailable,
-                            ToastDuration.Long
-                        )
+                if (vpnState == MainDesign.ConnectionState.Disconnected ||
+                    vpnState == MainDesign.ConnectionState.Connecting
+                ) {
+                    // VPN offline: the core is not loaded, so just remember the choice. It is
+                    // applied by the verification flow right after the profile starts.
+                    selectedProtocol = protocol
+                    design?.setProtocolSelected(protocol)
+                    return@launch
+                }
+
+                val topology = awaitTopology(TOPOLOGY_TIMEOUT_MS)
+                if (topology == null || !topology.isUsable) {
+                    selectedProtocol = protocol
+                    design?.setProtocolSelected(protocol)
+                    return@launch
+                }
+
+                if (protocol == MainDesign.Protocol.Auto) {
+                    val autoPlan = if (topology.hasAutoGroup) {
+                        SelectionPlan("خودکار", topology.autoGroup, topology.mainGroup)
+                    } else {
+                        topology.pickAmnezia()?.let { SelectionPlan("خودکار", it, topology.mainGroup) }
                     }
+                    if (autoPlan == null) {
+                        fallbackToAuto(DesignR.string.rofgha_protocol_fallback_auto)
+                        return@launch
+                    }
+                    selectedProtocol = MainDesign.Protocol.Auto
+                    design?.setProtocolSelected(MainDesign.Protocol.Auto)
+                    applySelection(topology, autoPlan)
+                    preferCurrentSelectionOnce = true
+                    restartVerification()
+                    return@launch
+                }
+
+                val plan = buildExplicitPlan(topology, protocol)
+                if (plan == null) {
+                    // This profile has no node for that chip: switch back to ⚡ خودکار with a
+                    // helpful message instead of killing the VPN abruptly.
+                    Log.w("Rofgha chips: ${protocol.name} has no node in profile -> Auto")
+                    fallbackToAuto(DesignR.string.rofgha_protocol_fallback_auto)
                     return@launch
                 }
 
@@ -524,6 +573,12 @@ class MainActivity : BaseActivity<MainDesign>() {
                 if (vpnState == MainDesign.ConnectionState.Connected ||
                     vpnState == MainDesign.ConnectionState.Verifying
                 ) {
+                    val applied = applySelection(topology, plan)
+                    if (!applied) {
+                        Log.w("Rofgha chips: could not patch selectors for ${protocol.name} -> Auto")
+                        fallbackToAuto(DesignR.string.rofgha_protocol_fallback_auto)
+                        return@launch
+                    }
                     restartVerification()
                 }
             } catch (e: CancellationException) {
@@ -536,98 +591,315 @@ class MainActivity : BaseActivity<MainDesign>() {
         protocolJob = job
     }
 
+    private suspend fun fallbackToAuto(toastRes: Int) {
+        selectedProtocol = MainDesign.Protocol.Auto
+        saveSelectedProtocol(selectedProtocol)
+        design?.setProtocolSelected(MainDesign.Protocol.Auto)
+        design?.showToast(toastRes, ToastDuration.Long)
+        if (vpnState == MainDesign.ConnectionState.Connected ||
+            vpnState == MainDesign.ConnectionState.Verifying
+        ) {
+            preferCurrentSelectionOnce = true
+            restartVerification()
+        }
+    }
+
+    private suspend fun awaitTopology(timeoutMs: Long): RofghaTopology? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var last: RofghaTopology? = null
+        while (true) {
+            val topology = try {
+                withClash { RofghaTopology.load(this) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (topology != null) {
+                last = topology
+                if (topology.isUsable) return topology
+            }
+            if (SystemClock.elapsedRealtime() >= deadline || !isActive) return last
+            delay(350L)
+        }
+    }
+
+    private suspend fun refreshTopology(fallback: RofghaTopology): RofghaTopology {
+        val topology = try {
+            withClash { RofghaTopology.load(this) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        return if (topology != null && topology.isUsable) topology else fallback
+    }
+
     /**
-     * Maps the five UI protocol chips onto the groups of the Rofgha WARP subscription:
-     *  - ⚡ خودکار     : 🚀 节点选择 = ⚡ 自动选择 (url-test picks the fastest WARP node)
-     *  - AmneziaWG    : 🚀 节点选择 = best (lowest-delay) AmneziaWG-* node, no landing
-     *  - MASQUE       : 🚀 节点选择 = best (lowest-delay) MASQUE_* node, no landing
-     *  - WARP-in-WARP : two-hop chain via mihomo dialer-proxy — AmneziaWG WARP carrier +
-     *                   VPN Gate landing node in 🏠 落地选择 (the landing nodes already carry
-     *                   dialer-proxy: 🚀 节点选择 in the subscription YAML). If the landing pool
-     *                   is empty this falls back to the AmneziaWG carrier only.
-     *  - VPN Gate     : two-hop chain — ⚡ 自动选择 WARP carrier + VPN Gate landing node.
-     * Nothing is written to the subscription itself; only existing selectors are patched.
+     * ⚡ خودکار: tries the real methods of the active subscription one after another
+     * (AmneziaWG → MASQUE → VPN Gate ×2 → WARP-in-WARP) and stops at the first one whose
+     * traffic really leaves through a non-Iran exit. The status pill shows the current test.
      */
-    private suspend fun applyProtocolSelection(protocol: MainDesign.Protocol): Boolean = withClash {
-        val names = queryProxyGroupNames(false)
-        if (GROUP_PROXY !in names) return@withClash false
+    private suspend fun runAutoCycle(initialTopology: RofghaTopology): Boolean {
+        val failedNodes = mutableSetOf<String>()
+        val failedLandings = mutableSetOf<String>()
+        var iranBlocked = false
+        var attempted = 0
 
-        val hasAuto = GROUP_AUTO in names
-        val hasLanding = GROUP_LANDING in names
+        for (stage in AUTO_STAGES) {
+            if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return iranBlocked
 
-        suspend fun pickNode(prefixes: List<String>): String? {
-            val groupNames = mutableListOf<String>()
-            if (hasAuto) groupNames.add(GROUP_AUTO)
-            groupNames.add(GROUP_PROXY)
+            val topology = refreshTopology(initialTopology)
+            val plan = buildAutoPlan(topology, stage, failedNodes, failedLandings) ?: continue
 
-            for (groupName in groupNames) {
-                val group = queryProxyGroup(groupName, ProxySort.Delay)
-                val candidates = group.proxies.filter { proxy ->
-                    !proxy.isGroup && prefixes.any { prefix -> proxy.name.startsWith(prefix, ignoreCase = true) }
+            design?.setVerifyingLabel(plan.label)
+            val applied = applySelection(topology, plan)
+            if (!applied) {
+                Log.w("Rofgha auto: cannot apply ${plan.label} (main=${plan.mainTarget}, landing=${plan.landingTarget})")
+                markFailed(topology, plan, failedNodes, failedLandings)
+                continue
+            }
+
+            attempted++
+            Log.i("Rofgha auto: testing ${plan.label} via main=${plan.mainTarget} landing=${plan.landingTarget}")
+            delay(350L)
+
+            val window = if (attempted == 1) FIRST_PROBE_WINDOW_MS else NEXT_PROBE_WINDOW_MS
+            when (verifyWindow(window)) {
+                VerifyOutcome.Verified -> return false
+                VerifyOutcome.BlockedIran -> {
+                    iranBlocked = true
+                    markFailed(topology, plan, failedNodes, failedLandings)
                 }
-                if (candidates.isEmpty()) continue
-                val best = candidates.firstOrNull { it.delay > 0 } ?: candidates.first()
-                return best.name
+                VerifyOutcome.NoResponse -> markFailed(topology, plan, failedNodes, failedLandings)
             }
-            return null
         }
 
-        suspend fun pickLanding(): String? {
-            if (!hasLanding) return null
-            val group = queryProxyGroup(GROUP_LANDING, ProxySort.Delay)
-            val candidates = group.proxies.filter { proxy ->
-                !proxy.isGroup && proxy.name != GROUP_PROXY
+        if (attempted == 0) {
+            Log.w("Rofgha auto: no usable protocol node found in the active profile")
+        }
+        return iranBlocked
+    }
+
+    private fun buildAutoPlan(
+        topology: RofghaTopology,
+        stage: AutoStage,
+        failedNodes: MutableSet<String>,
+        failedLandings: MutableSet<String>
+    ): SelectionPlan? {
+        val main = topology.mainGroup ?: return null
+        return when (stage) {
+            AutoStage.AmneziaWG -> {
+                val node = topology.pickAmnezia(failedNodes) ?: return null
+                SelectionPlan(stageLabel(stage), node, main)
             }
-            if (candidates.isEmpty()) return null
-            val rotated = candidates.filter { it.name != lastFailedLanding }
-            val pool = if (rotated.isNotEmpty()) rotated else candidates
-            val best = pool.firstOrNull { it.delay > 0 } ?: pool.first()
-            return best.name
+            AutoStage.Masque -> {
+                val node = topology.pickMasque(failedNodes) ?: return null
+                SelectionPlan(stageLabel(stage), node, main)
+            }
+            AutoStage.VpnGate -> {
+                val landing = topology.pickLanding(failedLandings) ?: return null
+                val carrier = if (topology.hasAutoGroup) {
+                    topology.autoGroup
+                } else {
+                    topology.pickAmnezia(failedNodes) ?: main
+                }
+                SelectionPlan(stageLabel(stage), carrier, landing)
+            }
+            AutoStage.WarpInWarp -> {
+                val carrier = topology.pickAmnezia(failedNodes)
+                    ?: topology.pickMasque(failedNodes)
+                    ?: return null
+                val landing = topology.pickLanding(failedLandings)
+                SelectionPlan(stageLabel(stage), carrier, landing ?: main)
+            }
         }
+    }
 
-        fun resetLanding() {
-            if (hasLanding) patchSelector(GROUP_LANDING, GROUP_PROXY)
-        }
-
-        when (protocol) {
+    private fun buildExplicitPlan(topology: RofghaTopology, protocol: MainDesign.Protocol): SelectionPlan? {
+        val main = topology.mainGroup ?: return null
+        return when (protocol) {
             MainDesign.Protocol.Auto -> {
-                if (!hasAuto) return@withClash false
-                patchSelector(GROUP_PROXY, GROUP_AUTO)
-                resetLanding()
-                true
+                if (topology.hasAutoGroup) {
+                    SelectionPlan("خودکار", topology.autoGroup, main)
+                } else {
+                    topology.pickAmnezia()?.let { SelectionPlan("خودکار", it, main) }
+                }
             }
             MainDesign.Protocol.AmneziaWG -> {
-                val node = pickNode(listOf("AmneziaWG")) ?: return@withClash false
-                patchSelector(GROUP_PROXY, node)
-                resetLanding()
-                true
+                topology.pickAmnezia()?.let { SelectionPlan("AmneziaWG", it, main) }
             }
             MainDesign.Protocol.Masque -> {
-                val node = pickNode(listOf("MASQUE")) ?: return@withClash false
-                patchSelector(GROUP_PROXY, node)
-                resetLanding()
-                true
+                topology.pickMasque()?.let { SelectionPlan("MASQUE", it, main) }
             }
             MainDesign.Protocol.VpnGate -> {
-                val landing = pickLanding() ?: return@withClash false
-                if (hasAuto) patchSelector(GROUP_PROXY, GROUP_AUTO)
-                patchSelector(GROUP_LANDING, landing)
-                true
+                val landing = topology.pickLanding() ?: return null
+                val carrier = if (topology.hasAutoGroup) {
+                    topology.autoGroup
+                } else {
+                    topology.pickAmnezia() ?: main
+                }
+                SelectionPlan("VPN Gate", carrier, landing)
             }
             MainDesign.Protocol.WarpInWarp -> {
-                val carrier = pickNode(listOf("AmneziaWG"))
-                    ?: pickNode(listOf("MASQUE"))
-                    ?: return@withClash false
-                val landing = pickLanding()
-                patchSelector(GROUP_PROXY, carrier)
-                if (landing != null) {
-                    patchSelector(GROUP_LANDING, landing)
-                    true
-                } else {
-                    resetLanding()
-                    true
+                val carrier = topology.pickAmnezia() ?: topology.pickMasque() ?: return null
+                val landing = topology.pickLanding()
+                SelectionPlan("WARP-in-WARP", carrier, landing ?: main)
+            }
+        }
+    }
+
+    private fun stageLabel(stage: AutoStage): String {
+        return when (stage) {
+            AutoStage.AmneziaWG -> "AmneziaWG"
+            AutoStage.Masque -> "MASQUE"
+            AutoStage.VpnGate -> "VPN Gate"
+            AutoStage.WarpInWarp -> "WARP-in-WARP"
+        }
+    }
+
+    private fun markFailed(
+        topology: RofghaTopology,
+        plan: SelectionPlan,
+        failedNodes: MutableSet<String>,
+        failedLandings: MutableSet<String>
+    ) {
+        val mainTarget = plan.mainTarget
+        if (!mainTarget.isNullOrBlank() && mainTarget != topology.mainGroup && mainTarget != topology.autoGroup) {
+            if (topology.amneziaNodes().any { it.name == mainTarget } ||
+                topology.masqueNodes().any { it.name == mainTarget }
+            ) {
+                failedNodes.add(mainTarget)
+            }
+        }
+        val landingTarget = plan.landingTarget
+        if (!landingTarget.isNullOrBlank() && topology.hasLandingGroup &&
+            landingTarget != topology.mainGroup && landingTarget != topology.landingGroup
+        ) {
+            if (topology.landingNodes().any { it.name == landingTarget }) {
+                failedLandings.add(landingTarget)
+            }
+        }
+    }
+
+    /**
+     * Applies a plan with the live core: main selector → target, landing selector → target.
+     * Nothing is written to the subscription itself; only existing selectors are patched.
+     */
+    private suspend fun applySelection(topology: RofghaTopology, plan: SelectionPlan): Boolean = withClash {
+        val main = topology.mainGroup ?: return@withClash false
+        var ok = true
+
+        val mainTarget = plan.mainTarget
+        if (!mainTarget.isNullOrBlank() && mainTarget != main) {
+            val patched = try {
+                patchSelector(main, mainTarget)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+            if (!patched) {
+                Log.w("Rofgha patch failed: $main -> $mainTarget")
+                ok = false
+            }
+        }
+
+        val landing = topology.landingGroup
+        val landingTarget = plan.landingTarget
+        if (ok && landing != null && !landingTarget.isNullOrBlank() && landingTarget != landing) {
+            val patched = try {
+                patchSelector(landing, landingTarget)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+            if (!patched) {
+                Log.w("Rofgha patch failed: $landing -> $landingTarget")
+                ok = false
+            }
+        }
+        ok
+    }
+
+    private suspend fun probeRound(timeoutMs: Long): VerifyOutcome {
+        val result = withContext(Dispatchers.IO) { RofghaProbe.probeExitInfo(timeoutMs) }
+        return when (result) {
+            is RofghaProbe.ProbeResult.Exit -> {
+                val pingMs = withContext(Dispatchers.IO) { RofghaProbe.measurePingMs() }
+                    ?: result.info.elapsedMs
+                onVerified(result.info, pingMs)
+                VerifyOutcome.Verified
+            }
+            is RofghaProbe.ProbeResult.BlockedIran -> VerifyOutcome.BlockedIran
+            RofghaProbe.ProbeResult.NoResponse -> VerifyOutcome.NoResponse
+        }
+    }
+
+    /**
+     * Probes real traffic for up to [windowMs]. Returns Verified the moment a non-Iran exit
+     * answers; BlockedIran after two consecutive Iranian exits; otherwise NoResponse.
+     */
+    private suspend fun verifyWindow(windowMs: Long): VerifyOutcome {
+        val deadline = SystemClock.elapsedRealtime() + windowMs
+        var iranStreak = 0
+        var pastIran = false
+        var round = 0
+
+        while (isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) break
+            val roundTimeout = remaining.coerceAtMost(RofghaProbe.ROUND_TIMEOUT_MS)
+
+            when (probeRound(roundTimeout)) {
+                VerifyOutcome.Verified -> return VerifyOutcome.Verified
+                VerifyOutcome.BlockedIran -> {
+                    pastIran = true
+                    iranStreak++
+                    if (iranStreak >= 2) return VerifyOutcome.BlockedIran
+                    delay(400L)
+                }
+                VerifyOutcome.NoResponse -> {
+                    delay(250L)
+                    val left = deadline - SystemClock.elapsedRealtime()
+                    if (round == 0 && left > 2500L) {
+                        // Warm a freshly switched path with the tiny 204 checks before one retry.
+                        withContext(Dispatchers.IO) { RofghaProbe.probeTunnelAlive(2000L) }
+                    }
                 }
             }
+            round++
+        }
+        return if (pastIran) VerifyOutcome.BlockedIran else VerifyOutcome.NoResponse
+    }
+
+    // ---------------- Saved chip preference ----------------
+
+    private fun loadSavedProtocol(): MainDesign.Protocol {
+        return try {
+            val saved = getSharedPreferences(PROTOCOL_PREFS, MODE_PRIVATE).getString(PROTOCOL_KEY, null)
+            MainDesign.Protocol.values().firstOrNull { it.name == saved } ?: MainDesign.Protocol.Auto
+        } catch (_: Throwable) {
+            MainDesign.Protocol.Auto
+        }
+    }
+
+    private fun hasSavedProtocol(): Boolean {
+        return try {
+            getSharedPreferences(PROTOCOL_PREFS, MODE_PRIVATE).getString(PROTOCOL_KEY, null) != null
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun saveSelectedProtocol(protocol: MainDesign.Protocol) {
+        try {
+            getSharedPreferences(PROTOCOL_PREFS, MODE_PRIVATE)
+                .edit()
+                .putString(PROTOCOL_KEY, protocol.name)
+                .apply()
+        } catch (_: Throwable) {
         }
     }
 
@@ -836,7 +1108,6 @@ class MainActivity : BaseActivity<MainDesign>() {
 
     private var lastSawConfig = false
     private var lastSawVerifying = false
-    private var lastFailedLanding: String? = null
 
     // ---------------- Misc ----------------
 
@@ -943,12 +1214,24 @@ class MainActivity : BaseActivity<MainDesign>() {
             "https://notes-sync-edge.notes-sync-1492.workers.dev/sub?token=208acd36e8b8909997aebf8400fe6f75"
         const val TELEGRAM_SUPPORT_URL = "https://t.me/rofaghavpn"
 
-        private const val GROUP_PROXY = "🚀 节点选择"
-        private const val GROUP_AUTO = "⚡ 自动选择"
-        private const val GROUP_LANDING = "🏠 落地选择"
+        private const val PROTOCOL_PREFS = "rofgha_protocol"
+        private const val PROTOCOL_KEY = "selected"
 
         private const val CONNECT_TIMEOUT_MS = 22_000L
-        private const val VERIFY_TIMEOUT_MS = 32_000L
+        private const val VERIFY_START_TIMEOUT_MS = 20_000L
+        private const val TOPOLOGY_TIMEOUT_MS = 8_000L
+        private const val QUICK_CURRENT_WINDOW_MS = 4_000L
+        private const val EXPLICIT_PROBE_WINDOW_MS = 12_000L
+        private const val FIRST_PROBE_WINDOW_MS = 13_000L
+        private const val NEXT_PROBE_WINDOW_MS = 9_000L
         private const val PING_INTERVAL_MS = 9_000L
+
+        private val AUTO_STAGES = listOf(
+            AutoStage.AmneziaWG,
+            AutoStage.Masque,
+            AutoStage.VpnGate,
+            AutoStage.VpnGate,
+            AutoStage.WarpInWarp
+        )
     }
 }

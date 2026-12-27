@@ -382,6 +382,7 @@
     <string name="rofgha_status_connecting">در حال اتصال</string>
     <string name="rofgha_status_connecting_protocol">در حال اتصال (%1$s)</string>
     <string name="rofgha_status_verifying">در حال تست عبور واقعی داده…</string>
+    <string name="rofgha_status_testing">در حال تست %1$s…</string>
     <string name="rofgha_status_connected">متصل شد</string>
     <string name="rofgha_timer_placeholder">00:00:00</string>
     <string name="rofgha_ping_placeholder">-- ms</string>
@@ -417,6 +418,7 @@
     <string name="rofgha_exit_iran_blocked">ترافیک از ایران خارج نشد؛ پروتکل دیگری را امتحان کن</string>
     <string name="rofgha_connect_timeout">اتصال برقرار نشد؛ دوباره تلاش کن</string>
     <string name="rofgha_protocol_unavailable">نودی برای این پروتکل در کانفیگ پیدا نشد</string>
+    <string name="rofgha_protocol_fallback_auto">برای این پروتکل نودی در کانفیگ نبود؛ به حالت خودکار برگشتیم</string>
     <string name="rofgha_protocol_applied">پروتکل %1$s فعال شد</string>
     <string name="rofgha_update_title">در حال دریافت کانفیگ…</string>
     <string name="rofgha_update_title_done">کانفیگ آماده است</string>

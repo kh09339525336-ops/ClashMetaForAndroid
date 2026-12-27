@@ -22,7 +22,14 @@
         android:layout_height="match_parent"
         android:importantForAccessibility="no" />
 
+    <!--
+        Responsive column: the middle content scrolls (fillViewport) and takes all the
+        height that is left, while the bottom dock (آپدیت کانفیگ / پشتیبانی تلگرام) is a
+        real row of the column pinned under the scroll area, so it can never be clipped
+        off-screen or covered by the gesture bar, on tall and compact phones alike.
+    -->
     <LinearLayout
+        android:id="@+id/root_column"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical">
@@ -44,9 +51,9 @@
                 android:gravity="center_horizontal"
                 android:orientation="vertical"
                 android:paddingStart="18dp"
-                android:paddingTop="140dp"
+                android:paddingTop="194dp"
                 android:paddingEnd="18dp"
-                android:paddingBottom="26dp">
+                android:paddingBottom="8dp">
 
                 <TextView
                     android:id="@+id/brand_text"
@@ -54,7 +61,12 @@
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
                     android:gravity="center"
-                    android:letterSpacing="0.38"
+                    android:includeFontPadding="false"
+                    android:letterSpacing="0.34"
+                    android:shadowColor="#CC05070D"
+                    android:shadowDx="0"
+                    android:shadowDy="2"
+                    android:shadowRadius="5"
                     android:text="@string/rofgha_brand"
                     android:textColor="@color/rofgha_gold"
                     android:textDirection="ltr"
@@ -65,17 +77,17 @@
                     android:id="@+id/welcome_text"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
+                    android:layout_marginTop="6dp"
                     android:fontFamily="@font/iran_nastaliq"
                     android:gravity="center"
                     android:includeFontPadding="false"
-                    android:minHeight="58dp"
-                    android:paddingTop="6dp"
-                    android:paddingBottom="10dp"
+                    android:minHeight="52dp"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="6dp"
                     android:text="@string/rofgha_welcome"
                     android:textColor="@color/rofgha_welcome"
                     android:textDirection="rtl"
-                    android:textSize="23sp"
+                    android:textSize="22sp"
                     android:typeface="normal" />
 
                 <LinearLayout
@@ -88,9 +100,9 @@
                     android:layoutDirection="rtl"
                     android:orientation="horizontal"
                     android:paddingStart="14dp"
-                    android:paddingTop="6dp"
+                    android:paddingTop="5dp"
                     android:paddingEnd="14dp"
-                    android:paddingBottom="6dp">
+                    android:paddingBottom="5dp">
 
                     <View
                         android:id="@+id/status_dot"
@@ -105,6 +117,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:gravity="center"
+                        android:maxLines="1"
                         android:text="@string/rofgha_status_disconnected"
                         android:textColor="@color/rofgha_status_text"
                         android:textSize="12sp"
@@ -116,10 +129,10 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="7dp"
                         android:layout_marginEnd="7dp"
+                        android:alpha="0.35"
                         android:text="@string/rofgha_separator"
                         android:textColor="@color/rofgha_muted"
-                        android:textSize="11sp"
-                        android:alpha="0.35" />
+                        android:textSize="11sp" />
 
                     <TextView
                         android:id="@+id/timer_text"
@@ -138,10 +151,10 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="7dp"
                         android:layout_marginEnd="7dp"
+                        android:alpha="0.35"
                         android:text="@string/rofgha_separator"
                         android:textColor="@color/rofgha_muted"
-                        android:textSize="11sp"
-                        android:alpha="0.35" />
+                        android:textSize="11sp" />
 
                     <TextView
                         android:id="@+id/ping_text"
@@ -159,15 +172,15 @@
                     android:id="@+id/country_badge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="7dp"
+                    android:layout_marginTop="6dp"
                     android:background="@drawable/rofgha_country_badge_bg"
                     android:gravity="center_vertical"
                     android:layoutDirection="rtl"
                     android:orientation="horizontal"
                     android:paddingStart="12dp"
-                    android:paddingTop="4dp"
+                    android:paddingTop="3dp"
                     android:paddingEnd="12dp"
-                    android:paddingBottom="4dp">
+                    android:paddingBottom="3dp">
 
                     <TextView
                         android:id="@+id/country_flag"
@@ -212,8 +225,8 @@
 
                 <com.github.kr328.clash.design.view.RofghaPowerButton
                     android:id="@+id/connect_button"
-                    android:layout_width="220dp"
-                    android:layout_height="220dp"
+                    android:layout_width="170dp"
+                    android:layout_height="170dp"
                     android:layout_marginTop="2dp" />
 
                 <LinearLayout
@@ -270,13 +283,13 @@
                     android:id="@+id/speed_card"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="8dp"
                     android:background="@drawable/rofgha_card_bg"
                     android:orientation="vertical"
                     android:paddingStart="14dp"
-                    android:paddingTop="12dp"
+                    android:paddingTop="10dp"
                     android:paddingEnd="14dp"
-                    android:paddingBottom="8dp">
+                    android:paddingBottom="6dp">
 
                     <LinearLayout
                         android:layout_width="match_parent"
@@ -450,69 +463,61 @@
                     <com.github.kr328.clash.design.view.RofghaWaveView
                         android:id="@+id/speed_wave"
                         android:layout_width="match_parent"
-                        android:layout_height="74dp"
-                        android:layout_marginTop="6dp"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="4dp"
                         android:importantForAccessibility="no" />
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>
-    </LinearLayout>
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="130dp"
-        android:layout_gravity="bottom"
-        android:background="@drawable/rofgha_dock_scrim"
-        android:clickable="false"
-        android:importantForAccessibility="no" />
-
-    <LinearLayout
-        android:id="@+id/bottom_dock"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_gravity="bottom"
-        android:gravity="center"
-        android:layoutDirection="rtl"
-        android:orientation="horizontal"
-        android:paddingStart="16dp"
-        android:paddingTop="8dp"
-        android:paddingEnd="16dp"
-        android:paddingBottom="12dp">
 
         <LinearLayout
-            android:id="@+id/button_update"
-            style="@style/RofghaDockButton"
-            android:layout_marginEnd="5dp"
-            android:background="@drawable/rofgha_btn_update">
+            android:id="@+id/bottom_dock"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/rofgha_dock_scrim"
+            android:gravity="center"
+            android:layoutDirection="rtl"
+            android:orientation="horizontal"
+            android:paddingStart="16dp"
+            android:paddingTop="10dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="10dp">
 
-            <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:importantForAccessibility="no"
-                android:src="@drawable/ic_baseline_sync"
-                android:tint="@color/rofgha_icon" />
+            <LinearLayout
+                android:id="@+id/button_update"
+                style="@style/RofghaDockButton"
+                android:layout_marginEnd="4dp"
+                android:background="@drawable/rofgha_btn_update">
 
-            <TextView
-                style="@style/RofghaDockLabel"
-                android:text="@string/rofgha_update_config" />
-        </LinearLayout>
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_baseline_sync"
+                    android:tint="@color/rofgha_icon" />
 
-        <LinearLayout
-            android:id="@+id/button_support"
-            style="@style/RofghaDockButton"
-            android:layout_marginStart="5dp"
-            android:background="@drawable/rofgha_btn_support">
+                <TextView
+                    style="@style/RofghaDockLabel"
+                    android:text="@string/rofgha_update_config" />
+            </LinearLayout>
 
-            <ImageView
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:importantForAccessibility="no"
-                android:src="@drawable/ic_rofgha_send"
-                android:tint="@color/rofgha_icon" />
+            <LinearLayout
+                android:id="@+id/button_support"
+                style="@style/RofghaDockButton"
+                android:layout_marginStart="4dp"
+                android:background="@drawable/rofgha_btn_support">
 
-            <TextView
-                style="@style/RofghaDockLabel"
-                android:text="@string/rofgha_support" />
+                <ImageView
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_rofgha_send"
+                    android:tint="@color/rofgha_icon" />
+
+                <TextView
+                    style="@style/RofghaDockLabel"
+                    android:text="@string/rofgha_support" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>

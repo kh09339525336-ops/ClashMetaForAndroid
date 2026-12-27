@@ -96,6 +96,7 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
     private var pingMs: Int? = null
     private var sessionSeconds: Long = 0L
     private var updating: Boolean = false
+    private var verifyingLabel: String? = null
 
     // Update modal widgets (created lazily)
     private var updateDialog: Dialog? = null
@@ -241,7 +242,9 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
                 orbMode = RofghaPowerButton.Mode.CONNECTING
             }
             ConnectionState.Verifying -> {
-                statusValue = context.getString(R.string.rofgha_status_verifying)
+                statusValue = verifyingLabel?.let {
+                    context.getString(R.string.rofgha_status_testing, it)
+                } ?: context.getString(R.string.rofgha_status_verifying)
                 statusDotRes = R.drawable.rofgha_dot_connecting
                 welcomeRes = R.string.rofgha_welcome
                 orbMode = RofghaPowerButton.Mode.VERIFYING
@@ -387,6 +390,7 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
     suspend fun setDisconnected() {
         withContext(Dispatchers.Main) {
             state = ConnectionState.Disconnected
+            verifyingLabel = null
             sessionSeconds = 0L
             pingMs = null
             exitIp = null
@@ -400,6 +404,7 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
         withContext(Dispatchers.Main) {
             protocol = proto
             state = ConnectionState.Connecting
+            verifyingLabel = null
             sessionSeconds = 0L
             pingMs = null
             exitIp = null
@@ -409,8 +414,9 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
         }
     }
 
-    suspend fun setVerifying() {
+    suspend fun setVerifying(label: String? = null) {
         withContext(Dispatchers.Main) {
+            verifyingLabel = label
             state = ConnectionState.Verifying
             pingMs = null
             exitIp = null
@@ -420,9 +426,26 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
         }
     }
 
+    /**
+     * Updates the status pill while the real-traffic probe tries a protocol
+     * (e.g. «در حال تست AmneziaWG…»). Pass null for the generic verifying text.
+     */
+    suspend fun setVerifyingLabel(label: String?) {
+        withContext(Dispatchers.Main) {
+            verifyingLabel = label
+            if (state == ConnectionState.Verifying) {
+                val value = label?.let { context.getString(R.string.rofgha_status_testing, it) }
+                    ?: context.getString(R.string.rofgha_status_verifying)
+                statusText.text = value
+                connectButton.contentDescription = value
+            }
+        }
+    }
+
     suspend fun setConnected(countryCode: String?, countryName: String?, ip: String, ping: Int) {
         withContext(Dispatchers.Main) {
             state = ConnectionState.Connected
+            verifyingLabel = null
             sessionSeconds = 0L
             exitCountryFlag = flagEmoji(countryCode)
             exitCountryName = countryName
