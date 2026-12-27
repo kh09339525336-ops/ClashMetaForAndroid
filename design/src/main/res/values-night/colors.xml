@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Rofgha VPN v2 — Takht-e Jamshid Night theme (locked, always dark) -->
+    <!-- Rofgha VPN v2 — Takht-e Jamshid Night theme (untouched) -->
     <color name="rofgha_window_bg">#070B14</color>
     <color name="rofgha_surface">#B2090E19</color>
     <color name="rofgha_surface_strong">#F20B111E</color>
@@ -50,4 +50,15 @@
     <color name="rofgha_white">#FFFFFF</color>
     <color name="rofgha_dock_scrim_start">#00070B14</color>
     <color name="rofgha_dock_scrim_end">#D9070B14</color>
+    <!-- v2.1.0 day/night helper colours -->
+    <color name="rofgha_brand_shadow">#CC05070D</color>
+    <color name="rofgha_close_bg">#14FFFFFF</color>
+    <color name="rofgha_close_stroke">#29FFFFFF</color>
+    <color name="rofgha_progress_start">#D8B872</color>
+    <color name="rofgha_crenel">#BFEFD291</color>
+    <color name="rofgha_star">#FFEFD291</color>
+    <color name="rofgha_grid">#0FFFFFFF</color>
+    <color name="rofgha_wave_gold">#D8B872</color>
+    <color name="rofgha_orb_guide">#1FFFFFFF</color>
+    <color name="rofgha_orb_rim_off">#40FFFFFF</color>
 </resources>

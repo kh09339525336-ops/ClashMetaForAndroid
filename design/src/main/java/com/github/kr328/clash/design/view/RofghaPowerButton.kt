@@ -2,6 +2,7 @@ package com.github.kr328.clash.design.view
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RadialGradient
@@ -40,6 +41,11 @@ class RofghaPowerButton @JvmOverloads constructor(
     private val density = context.resources.displayMetrics.density
 
     private fun dp(value: Float): Float = value * density
+
+    /** Automatic day / night palette (v2.1.0): the orb core is frosted ivory in day mode. */
+    private val isNight: Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
 
     private fun color(resId: Int, fallback: Int): Int = try {
         ContextCompat.getColor(context, resId)
@@ -128,36 +134,54 @@ class RofghaPowerButton @JvmOverloads constructor(
         try {
             haloConnected = RadialGradient(
                 centerX, centerY, maxRadius * 1.04f,
-                intArrayOf(withAlpha(colorCyan, 0x5A), withAlpha(colorCyan, 0x00)),
+                intArrayOf(withAlpha(colorCyan, if (isNight) 0x5A else 0x40), withAlpha(colorCyan, 0x00)),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
             haloAmber = RadialGradient(
                 centerX, centerY, maxRadius * 1.02f,
-                intArrayOf(withAlpha(colorAmber, 0x40), withAlpha(colorAmber, 0x00)),
+                intArrayOf(withAlpha(colorAmber, if (isNight) 0x40 else 0x30), withAlpha(colorAmber, 0x00)),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
             haloOff = RadialGradient(
                 centerX, centerY, maxRadius,
-                intArrayOf(0x22EFD291, 0x00EFD291),
+                intArrayOf(if (isNight) 0x22EFD291 else 0x1FA5844A, 0x00000000),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
 
             val coreR = maxRadius * 0.28f
-            discNormal = RadialGradient(
-                centerX - coreR * 0.30f, centerY - coreR * 0.36f, coreR * 1.65f,
-                intArrayOf(0x33FFFFFF, 0xE6080F1C.toInt(), 0xFF050912.toInt()),
-                floatArrayOf(0f, 0.62f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            discConnected = RadialGradient(
-                centerX - coreR * 0.30f, centerY - coreR * 0.36f, coreR * 1.65f,
-                intArrayOf(0x552EE6E1, 0xE607101C.toInt(), 0xFF050912.toInt()),
-                floatArrayOf(0f, 0.62f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            discNormal = if (isNight) {
+                RadialGradient(
+                    centerX - coreR * 0.30f, centerY - coreR * 0.36f, coreR * 1.65f,
+                    intArrayOf(0x33FFFFFF, 0xE6080F1C.toInt(), 0xFF050912.toInt()),
+                    floatArrayOf(0f, 0.62f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            } else {
+                RadialGradient(
+                    centerX - coreR * 0.30f, centerY - coreR * 0.36f, coreR * 1.65f,
+                    intArrayOf(0xF2FFFFFF.toInt(), 0xF2FBF4E6.toInt(), 0xD9E3D2B0.toInt()),
+                    floatArrayOf(0f, 0.62f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            discConnected = if (isNight) {
+                RadialGradient(
+                    centerX - coreR * 0.30f, centerY - coreR * 0.36f, coreR * 1.65f,
+                    intArrayOf(0x552EE6E1, 0xE607101C.toInt(), 0xFF050912.toInt()),
+                    floatArrayOf(0f, 0.62f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            } else {
+                RadialGradient(
+                    centerX - coreR * 0.30f, centerY - coreR * 0.36f, coreR * 1.65f,
+                    intArrayOf(0xCCE6FFFB.toInt(), 0xF2F0FAF4.toInt(), 0xD9CBE6DA.toInt()),
+                    floatArrayOf(0f, 0.62f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
         } catch (_: Throwable) {
             // ignore shader failure; the draw path falls back to flat colors
         }
@@ -287,11 +311,11 @@ class RofghaPowerButton @JvmOverloads constructor(
 
         // subtle guide ring
         strokePaint.shader = null
-        strokePaint.color = 0x1FFFFFFF
+        strokePaint.color = color(R.color.rofgha_orb_guide, if (isNight) 0x1FFFFFFF else 0x33241C10)
         strokePaint.strokeWidth = dp(1f)
         canvas.drawCircle(centerX, centerY, arcRadius, strokePaint)
 
-        val alpha = if (connected) 235 else if (mode == Mode.OFF) 72 else 200
+        val alpha = if (connected) 235 else if (mode == Mode.OFF) (if (isNight) 72 else 110) else 200
         val baseDeg = Math.toDegrees(arcAngle.toDouble()).toFloat()
 
         drawGlowArc(canvas, arcRadius, baseDeg, 2.2f * RAD_TO_DEG, colorCyan, maxRadius * 0.045f, alpha)
@@ -342,7 +366,7 @@ class RofghaPowerButton @JvmOverloads constructor(
         strokePaint.color = when {
             connected -> withAlpha(colorCyan, 0xB0)
             active -> withAlpha(colorAmber, 0xB0)
-            else -> 0x40FFFFFF
+            else -> color(R.color.rofgha_orb_rim_off, 0x40FFFFFF)
         }
         canvas.drawCircle(centerX, centerY, coreRadius, strokePaint)
 
@@ -350,7 +374,7 @@ class RofghaPowerButton @JvmOverloads constructor(
         val glyphR = coreRadius * 0.48f
         val glyphStroke = coreRadius * 0.115f
         val glyphColor = when {
-            connected -> colorWhite
+            connected -> if (isNight) colorWhite else colorCyan
             active -> colorAmber
             else -> colorGlyph
         }

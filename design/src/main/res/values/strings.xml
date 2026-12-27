@@ -400,6 +400,10 @@
     <string name="rofgha_protocol_masque">MASQUE</string>
     <string name="rofgha_protocol_warp_in_warp">WARP-in-WARP</string>
     <string name="rofgha_protocol_vpngate">VPN Gate</string>
+    <string name="rofgha_protocol_free_mix">VLESS / V2Ray</string>
+    <string name="rofgha_free_mix_failed">کانفیگ‌های آزاد در دسترس نبود؛ با Rofgha WARP ادامه می‌دیم</string>
+    <string name="rofgha_free_mix_fallback_warp">کانفیگ آزاد جواب نداد؛ برگشتیم روی Rofgha WARP</string>
+    <string name="rofgha_free_mix_downloading">در حال دریافت کانفیگ‌های آزاد (VLESS / V2Ray)…</string>
     <string name="rofgha_speed_download">دانلود</string>
     <string name="rofgha_speed_upload">آپلود</string>
     <string name="rofgha_speed_live">سرعت زنده</string>

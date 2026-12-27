@@ -12,6 +12,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -20,28 +21,36 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Every request is made by the app itself. While the VpnService tunnel is up, Android routes
  * this traffic into the TUN device, mihomo forwards it through the active proxy group, and the
- * response tells us the real exit IP + country. If the tunnel is not working we either get no
- * response (timeout) or an Iranian exit (loc=IR), in which case the UI is NOT switched to
- * "متصل شد / روشن شدی !".
+ * response tells us the real exit IP + country.
+ *
+ * v2.1.0: a `loc=IR` answer (very common with Cloudflare WARP: the nearby PoP or the edge
+ * GeoIP keeps reporting the client's country) is NO LONGER treated as a dead tunnel. Any real
+ * exit IP that answered through the tunnel proves that data is flowing, so the UI switches to
+ * "متصل شد / روشن شدی !" and shows the real country honestly (`🇮🇷 IR (CF WARP)`). Among several
+ * answers a non-Iran exit is still preferred: after the first Iranian answer the race waits a
+ * short grace window for a non-Iran endpoint before settling on the Iranian result.
  *
  * All geo endpoints are raced in parallel with generous mobile-network timeouts (8s connect /
  * 8s read, one shared round budget) so a single blocked/slow host can never stall verification.
  */
 object RofghaProbe {
-    data class ExitInfo(val ip: String, val countryCode: String, val elapsedMs: Int)
+    data class ExitInfo(val ip: String, val countryCode: String, val elapsedMs: Int) {
+        val isIran: Boolean
+            get() = countryCode.equals("IR", ignoreCase = true)
+    }
 
     sealed class ProbeResult {
-        /** Traffic left through a non-Iran exit: the tunnel works. */
+        /** Traffic left through the tunnel and returned a real exit IP (Iran included). */
         data class Exit(val info: ExitInfo) : ProbeResult()
-
-        /** Traffic reached the internet with an Iranian exit: the tunnel is not carrying data. */
-        data class BlockedIran(val info: ExitInfo) : ProbeResult()
 
         /** Nothing answered inside the round budget. */
         object NoResponse : ProbeResult()
     }
 
-    private const val USER_AGENT = "RofghaVPN/2.0.1"
+    private const val USER_AGENT = "RofghaVPN/2.1.0"
+
+    /** How long an Iranian exit waits for a possibly faster-to-geolocate non-Iran endpoint. */
+    private const val IR_GRACE_MS = 1200L
     private const val CONNECT_TIMEOUT_MS = 8000
     private const val READ_TIMEOUT_MS = 8000
     private const val MAX_BODY_BYTES = 32768
@@ -71,15 +80,18 @@ object RofghaProbe {
     )
 
     /**
-     * Races every geo endpoint in parallel and returns as soon as one of them answers with
-     * an exit IP + country code. An IR answer is reported as [ProbeResult.BlockedIran];
-     * if nothing answers inside [timeoutMs] the round is [ProbeResult.NoResponse].
+     * Races every geo endpoint in parallel and returns as soon as a non-Iran exit answers.
+     * An Iranian answer is remembered and returned after a short grace window (so a non-Iran
+     * endpoint still wins when it is quick); any valid exit IP — Iran included — is reported
+     * as [ProbeResult.Exit] because it proves the tunnel carries real traffic. If nothing
+     * answers inside [timeoutMs] the round is [ProbeResult.NoResponse].
      */
     fun probeExitInfo(timeoutMs: Long = ROUND_TIMEOUT_MS): ProbeResult {
         val latch = CountDownLatch(1)
-        val winner = AtomicReference<ProbeResult?>(null)
-        val blocked = AtomicReference<ExitInfo?>(null)
+        val winner = AtomicReference<ExitInfo?>(null)
+        val iran = AtomicReference<ExitInfo?>(null)
         val pending = AtomicInteger(endpoints.size)
+        val graceScheduled = AtomicBoolean(false)
 
         val startedAt = SystemClock.elapsedRealtime()
 
@@ -89,9 +101,19 @@ object RofghaProbe {
                     try {
                         val info = fetchExitInfo(endpoint, startedAt)
                         if (info != null) {
-                            if (info.countryCode.equals("IR", ignoreCase = true)) {
-                                blocked.compareAndSet(null, info)
-                            } else if (winner.compareAndSet(null, ProbeResult.Exit(info))) {
+                            if (info.isIran) {
+                                iran.compareAndSet(null, info)
+                                if (graceScheduled.compareAndSet(false, true)) {
+                                    // Give a non-Iran endpoint a short chance to answer first.
+                                    probeExecutor.execute {
+                                        try {
+                                            Thread.sleep(IR_GRACE_MS)
+                                        } catch (_: InterruptedException) {
+                                        }
+                                        latch.countDown()
+                                    }
+                                }
+                            } else if (winner.compareAndSet(null, info)) {
                                 latch.countDown()
                             }
                         }
@@ -114,8 +136,8 @@ object RofghaProbe {
             Thread.currentThread().interrupt()
         }
 
-        winner.get()?.let { return it }
-        blocked.get()?.let { return ProbeResult.BlockedIran(it) }
+        winner.get()?.let { return ProbeResult.Exit(it) }
+        iran.get()?.let { return ProbeResult.Exit(it) }
         return ProbeResult.NoResponse
     }
 

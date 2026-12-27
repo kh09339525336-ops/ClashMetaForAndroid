@@ -40,12 +40,12 @@ class RofghaWaveView @JvmOverloads constructor(
     }
 
     private val colorCyan = color(R.color.rofgha_cyan, 0xFF2EE6E1.toInt())
-    private val colorGoldWave = 0xFFD8B872.toInt()
+    private val colorGoldWave = color(R.color.rofgha_wave_gold, 0xFFD8B872.toInt())
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = dp(1f)
-        color = 0x0FFFFFFF
+        color = color(R.color.rofgha_grid, 0x0FFFFFFF)
     }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE

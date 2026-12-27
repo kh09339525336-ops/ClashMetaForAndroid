@@ -77,6 +77,16 @@ class RofghaTopology private constructor(
         return !node.isGroup && !isSpecialNode(node) && !isAmneziaNode(node) && !isMasqueNode(node)
     }
 
+    /**
+     * True when the loaded profile is NOT the Rofgha WARP subscription: it has no AmneziaWG /
+     * MASQUE carrier nodes, e.g. the public free-config mix profile (VLESS / Trojan / SS /
+     * Hysteria2 / VMess).
+     */
+    fun looksLikeFreeMixProfile(): Boolean {
+        if (groups.isEmpty()) return false
+        return amneziaNodes().isEmpty() && masqueNodes().isEmpty()
+    }
+
     private fun autoNow(): String? = nowOf(autoGroup).takeIf { it.isNotBlank() }
 
     /** All dialable carrier nodes (AmneziaWG + MASQUE) in discovery order. */
@@ -172,10 +182,15 @@ class RofghaTopology private constructor(
             val auto = groups.values.firstOrNull { isAutoType(it) }?.name
                 ?: groups.keys.firstOrNull { it == PREFERRED_AUTO || it.contains("自动选择") || it.contains("auto", ignoreCase = true) }
 
+            val selects = groups.values.filter { isSelectType(it) && it.name != auto }
+            val preferredSelect = selects.firstOrNull { g ->
+                val n = g.name
+                n.contains("节点选择") || n.contains("选择代理") || n.contains("代理选择") ||
+                    n.contains("Proxy", ignoreCase = true) || n.contains("PROXY")
+            }
             val main = (if (groups.containsKey(PREFERRED_MAIN)) PREFERRED_MAIN else null)
-                ?: groups.values
-                    .filter { it.name != auto && isSelectType(it) }
-                    .maxByOrNull { it.nodes.size }?.name
+                ?: preferredSelect?.name
+                ?: selects.maxByOrNull { it.nodes.size }?.name
                 ?: groups.keys.firstOrNull { it != auto }
 
             val landing = (if (groups.containsKey(PREFERRED_LANDING)) PREFERRED_LANDING else null)

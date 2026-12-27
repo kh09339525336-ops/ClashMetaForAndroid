@@ -3,6 +3,7 @@ package com.github.kr328.clash.design
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -38,6 +39,7 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
         Masque(R.string.rofgha_protocol_masque),
         WarpInWarp(R.string.rofgha_protocol_warp_in_warp),
         VpnGate(R.string.rofgha_protocol_vpngate),
+        FreeMix(R.string.rofgha_protocol_free_mix),
     }
 
     enum class StepState {
@@ -83,7 +85,13 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
         Protocol.Masque to contentView.findViewById(R.id.chip_masque),
         Protocol.WarpInWarp to contentView.findViewById(R.id.chip_warp_in_warp),
         Protocol.VpnGate to contentView.findViewById(R.id.chip_vpngate),
+        Protocol.FreeMix to contentView.findViewById(R.id.chip_free_mix),
     )
+
+    /** Automatic day / night palette: true when Android is in dark mode. */
+    private val isNight: Boolean
+        get() = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
 
     @Volatile
     private var state: ConnectionState = ConnectionState.Disconnected
@@ -270,10 +278,18 @@ class MainDesign(context: Context) : Design<MainDesign.Request>(context) {
         try {
             if (isConnected) {
                 welcomeText.setTextColor(getColorCompat(R.color.rofgha_welcome_connected))
-                welcomeText.setShadowLayer(dp(9).toFloat(), 0f, 0f, 0x8C34F5D2.toInt())
+                if (isNight) {
+                    welcomeText.setShadowLayer(dp(9).toFloat(), 0f, 0f, 0x8C34F5D2.toInt())
+                } else {
+                    welcomeText.setShadowLayer(dp(5).toFloat(), 0f, dp(1).toFloat(), 0x80FFFFFF.toInt())
+                }
             } else {
                 welcomeText.setTextColor(getColorCompat(R.color.rofgha_welcome))
-                welcomeText.setShadowLayer(dp(8).toFloat(), 0f, dp(3).toFloat(), 0x59F0CF80)
+                if (isNight) {
+                    welcomeText.setShadowLayer(dp(8).toFloat(), 0f, dp(3).toFloat(), 0x59F0CF80)
+                } else {
+                    welcomeText.setShadowLayer(dp(5).toFloat(), 0f, dp(1).toFloat(), 0x80FFFFFF.toInt())
+                }
             }
             if (isConnected != wasConnected) {
                 welcomeText.animate().cancel()

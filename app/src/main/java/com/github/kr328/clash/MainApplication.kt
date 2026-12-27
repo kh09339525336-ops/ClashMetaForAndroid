@@ -2,6 +2,7 @@ package com.github.kr328.clash
 
 import android.app.Application
 import android.content.Context
+import androidx.appcompat.app.AppCompatDelegate
 import com.github.kr328.clash.common.Global
 import com.github.kr328.clash.common.compat.currentProcessName
 import com.github.kr328.clash.common.log.Log
@@ -23,12 +24,21 @@ class MainApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        // Make sure mihomo never stalls on dead Chinese DNS from public subscriptions.
+        RofghaDns.ensureReachableDns(this)
+
         val processName = currentProcessName
         extractGeoFiles()
 
         Log.d("Process $processName started")
 
         if (processName == packageName) {
+            // Rofgha VPN v2.1.0: automatic day / night theme follows the Android system setting.
+            try {
+                AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM)
+            } catch (_: Throwable) {
+            }
+
             Remote.launch()
         } else {
             sendServiceRecreated()

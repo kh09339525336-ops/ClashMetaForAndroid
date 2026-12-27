@@ -58,8 +58,20 @@ class MainActivity : BaseActivity<MainDesign>() {
     private var pingJob: Job? = null
     private var protocolJob: Job? = null
 
-    /** Result of one verification window for one protocol candidate. */
-    private enum class VerifyOutcome { Verified, BlockedIran, NoResponse }
+    /** Result of probing one protocol/selection candidate. */
+    private sealed class StageProbe {
+        /** A non-Iran exit answered: the best possible outcome. */
+        data class NonIran(val info: RofghaProbe.ExitInfo) : StageProbe()
+
+        /**
+         * The tunnel carries real traffic but the exit reports Iran (WARP) — or only
+         * generate_204 answered. Valid: the user gets connected and the badge stays honest.
+         */
+        data class IranOrAlive(val info: RofghaProbe.ExitInfo?) : StageProbe()
+
+        /** Nothing answered inside the window. */
+        object None : StageProbe()
+    }
 
     /** Ordered fallback list tried by the ⚡ خودکار chip. */
     private enum class AutoStage { AmneziaWG, Masque, VpnGate, WarpInWarp }
@@ -218,13 +230,7 @@ class MainActivity : BaseActivity<MainDesign>() {
 
     private suspend fun startClashAndVerify() {
         try {
-            val active = withProfile { queryActive() }
-
-            if (active == null || !active.imported) {
-                design?.showToast(DesignR.string.rofgha_importing, ToastDuration.Long)
-                this@MainActivity.launch { refreshDefaultProfile() }
-                return
-            }
+            if (!prepareProfileForConnect()) return
 
             preferCurrentSelectionOnce = false
             vpnState = MainDesign.ConnectionState.Connecting
@@ -309,68 +315,120 @@ class MainActivity : BaseActivity<MainDesign>() {
                 }
                 if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return@launch
 
-                val topology = awaitTopology(TOPOLOGY_TIMEOUT_MS)
+                // Which profile should the core have loaded right now? (Rofgha WARP vs free mix)
+                val quickTopology = loadTopologyOnce()
+                val wantFreeMix = when {
+                    selectedProtocol == MainDesign.Protocol.FreeMix -> true
+                    selectedProtocol == MainDesign.Protocol.Auto &&
+                        quickTopology?.looksLikeFreeMixProfile() == true -> true
+                    else -> false
+                }
+                val topology = awaitProfileTopology(wantFreeMix, TOPOLOGY_TIMEOUT_MS + PROFILE_SWITCH_TIMEOUT_MS)
                 if (topology == null || !topology.isUsable) {
                     Log.w("Rofgha verify: core groups unavailable (groups=${topology?.groupNames})")
-                    finishVerificationFailed(false)
+                    finishVerificationFailed()
                     return@launch
                 }
-
-                var iranBlocked = false
 
                 // Coming back to an already running VPN: first try whatever is selected right now
                 // (4s) before patching anything, so a healthy session is never disturbed.
                 if (preferCurrentSelectionOnce) {
                     preferCurrentSelectionOnce = false
-                    val quick = verifyWindow(QUICK_CURRENT_WINDOW_MS)
-                    when (quick) {
-                        VerifyOutcome.Verified -> return@launch
-                        VerifyOutcome.BlockedIran -> iranBlocked = true
-                        VerifyOutcome.NoResponse -> Unit
+                    when (val quick = probeStage(QUICK_CURRENT_WINDOW_MS)) {
+                        is StageProbe.NonIran -> {
+                            setAutoPrefFreeMix(false)
+                            connectFromStage(quick)
+                            return@launch
+                        }
+                        is StageProbe.IranOrAlive -> {
+                            connectFromStage(quick)
+                            return@launch
+                        }
+                        StageProbe.None -> Unit
                     }
                 }
 
-                if (selectedProtocol == MainDesign.Protocol.Auto) {
-                    iranBlocked = runAutoCycle(topology) || iranBlocked
-                } else {
-                    val plan = buildExplicitPlan(topology, selectedProtocol)
-                    val applied = plan != null && applySelection(topology, plan)
-                    if (!applied) {
-                        // The active profile has no node for this chip: fall back to ⚡ خودکار
-                        // instead of leaving the user with a dead connection.
-                        Log.w("Rofgha verify: chip ${selectedProtocol.name} has no node in profile -> Auto")
-                        selectedProtocol = MainDesign.Protocol.Auto
-                        saveSelectedProtocol(selectedProtocol)
-                        design?.setProtocolSelected(MainDesign.Protocol.Auto)
-                        design?.showToast(DesignR.string.rofgha_protocol_fallback_auto, ToastDuration.Long)
-                        iranBlocked = runAutoCycle(topology) || iranBlocked
-                    } else {
-                        design?.setVerifyingLabel(plan!!.label)
-                        delay(300L)
-                        when (verifyWindow(EXPLICIT_PROBE_WINDOW_MS)) {
-                            VerifyOutcome.Verified -> return@launch
-                            VerifyOutcome.BlockedIran -> iranBlocked = true
-                            VerifyOutcome.NoResponse -> iranBlocked = false
+                when {
+                    selectedProtocol == MainDesign.Protocol.FreeMix -> {
+                        val freeOk = if (topology.looksLikeFreeMixProfile()) {
+                            runFreeMixCycle(topology)
+                        } else {
+                            false
+                        }
+                        if (!freeOk && isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+                            Log.w("Rofgha verify: Free Mix failed -> WARP Auto")
+                            selectedProtocol = MainDesign.Protocol.Auto
+                            saveSelectedProtocol(selectedProtocol)
+                            design?.setProtocolSelected(MainDesign.Protocol.Auto)
+                            design?.showToast(DesignR.string.rofgha_free_mix_fallback_warp, ToastDuration.Long)
+                            if (activateWarpProfile()) {
+                                val warpTopo = awaitProfileTopology(false, PROFILE_SWITCH_TIMEOUT_MS + TOPOLOGY_TIMEOUT_MS)
+                                if (warpTopo != null && warpTopo.isUsable) {
+                                    runAutoCycle(warpTopo, allowFreeMixFallback = false)
+                                }
+                            }
+                        }
+                    }
+                    selectedProtocol == MainDesign.Protocol.Auto && topology.looksLikeFreeMixProfile() -> {
+                        // ⚡ خودکار previously landed on the free mix profile: try it first.
+                        if (!runFreeMixCycle(topology) && isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+                            if (activateWarpProfile()) {
+                                val warpTopo = awaitProfileTopology(false, PROFILE_SWITCH_TIMEOUT_MS + TOPOLOGY_TIMEOUT_MS)
+                                if (warpTopo != null && warpTopo.isUsable) {
+                                    runAutoCycle(warpTopo, allowFreeMixFallback = false)
+                                }
+                            }
+                        }
+                    }
+                    selectedProtocol == MainDesign.Protocol.Auto -> {
+                        runAutoCycle(topology)
+                    }
+                    else -> {
+                        val plan = buildExplicitPlan(topology, selectedProtocol)
+                        val applied = plan != null && applySelection(topology, plan)
+                        if (!applied) {
+                            // The active profile has no node for this chip: fall back to ⚡ خودکار
+                            // instead of leaving the user with a dead connection.
+                            Log.w("Rofgha verify: chip ${selectedProtocol.name} has no node in profile -> Auto")
+                            selectedProtocol = MainDesign.Protocol.Auto
+                            saveSelectedProtocol(selectedProtocol)
+                            design?.setProtocolSelected(MainDesign.Protocol.Auto)
+                            design?.showToast(DesignR.string.rofgha_protocol_fallback_auto, ToastDuration.Long)
+                            runAutoCycle(topology)
+                        } else {
+                            design?.setVerifyingLabel(plan!!.label)
+                            delay(300L)
+                            when (val r = probeStage(EXPLICIT_PROBE_WINDOW_MS)) {
+                                is StageProbe.NonIran -> {
+                                    connectFromStage(r)
+                                    return@launch
+                                }
+                                is StageProbe.IranOrAlive -> {
+                                    connectFromStage(r)
+                                    return@launch
+                                }
+                                StageProbe.None -> Unit
+                            }
                         }
                     }
                 }
 
                 if (isActive && vpnState == MainDesign.ConnectionState.Verifying) {
-                    finishVerificationFailed(iranBlocked)
+                    finishVerificationFailed()
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 Log.w("Verification failed: ${t.message}", t)
                 if (vpnState == MainDesign.ConnectionState.Verifying) {
-                    finishVerificationFailed(false)
+                    finishVerificationFailed()
                 }
             }
         }
         verificationJob = job
     }
 
-    private suspend fun finishVerificationFailed(iranBlocked: Boolean) {
+    private suspend fun finishVerificationFailed() {
         try {
             stopClashService()
         } catch (_: Throwable) {
@@ -378,8 +436,7 @@ class MainActivity : BaseActivity<MainDesign>() {
         vpnState = MainDesign.ConnectionState.Disconnected
         design?.setDisconnected()
         design?.showToast(
-            if (iranBlocked) DesignR.string.rofgha_exit_iran_blocked
-            else DesignR.string.rofgha_verification_failed,
+            DesignR.string.rofgha_verification_failed,
             ToastDuration.Long
         )
     }
@@ -402,12 +459,31 @@ class MainActivity : BaseActivity<MainDesign>() {
         vpnState = MainDesign.ConnectionState.Connected
         preferCurrentSelectionOnce = false
         sessionStartElapsed = SystemClock.elapsedRealtime()
+        val countryName = if (probe.isIran) {
+            // WARP often reports loc=IR (nearby PoP / preserved GeoIP) while traffic flows.
+            // Keep the badge honest instead of pretending it is a foreign exit.
+            "IR (CF WARP)"
+        } else {
+            RofghaCountries.persianName(probe.countryCode) ?: probe.countryCode
+        }
         design?.setConnected(
             probe.countryCode,
-            RofghaCountries.persianName(probe.countryCode),
+            countryName,
             probe.ip,
             pingMs
         )
+        startLoops()
+    }
+
+    /** Connected with a working tunnel (generate_204 passed) whose exit country is unknown. */
+    private suspend fun onVerifiedTunnelOnly(pingMs: Int) {
+        if (vpnState != MainDesign.ConnectionState.Verifying &&
+            vpnState != MainDesign.ConnectionState.Connecting
+        ) return
+        vpnState = MainDesign.ConnectionState.Connected
+        preferCurrentSelectionOnce = false
+        sessionStartElapsed = SystemClock.elapsedRealtime()
+        design?.setConnected(null, "CF WARP", "—", pingMs)
         startLoops()
     }
 
@@ -487,7 +563,12 @@ class MainActivity : BaseActivity<MainDesign>() {
     // ---------------- Protocol chips & auto fallback ----------------
 
     private suspend fun syncProtocolFromClash() {
-        val topology = awaitTopology(3000L) ?: return
+        val topology = awaitProfileTopology(false, 3000L) ?: return
+        if (topology.looksLikeFreeMixProfile()) {
+            selectedProtocol = MainDesign.Protocol.FreeMix
+            design?.setProtocolSelected(MainDesign.Protocol.FreeMix)
+            return
+        }
         val main = topology.mainGroup ?: return
         val mainNow = topology.nowOf(main)
         if (mainNow.isBlank()) return
@@ -522,6 +603,9 @@ class MainActivity : BaseActivity<MainDesign>() {
         val job = this@MainActivity.launch {
             try {
                 saveSelectedProtocol(protocol)
+                if (protocol != MainDesign.Protocol.FreeMix) {
+                    setAutoPrefFreeMix(false)
+                }
 
                 if (vpnState == MainDesign.ConnectionState.Disconnected ||
                     vpnState == MainDesign.ConnectionState.Connecting
@@ -533,7 +617,51 @@ class MainActivity : BaseActivity<MainDesign>() {
                     return@launch
                 }
 
-                val topology = awaitTopology(TOPOLOGY_TIMEOUT_MS)
+                // ---- Free mix chip: switch the live core to the public VLESS/Trojan/SS profile ----
+                if (protocol == MainDesign.Protocol.FreeMix) {
+                    val fm = ensureFreeMixProfile()
+                    if (fm == null) {
+                        Log.w("Rofgha Free Mix unavailable -> Auto")
+                        fallbackToAuto(DesignR.string.rofgha_free_mix_failed)
+                        return@launch
+                    }
+                    val active = try {
+                        withProfile { queryActive() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (active?.uuid != fm.uuid || !active.imported) {
+                        try {
+                            withProfile { setActive(fm) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Log.w("Rofgha Free Mix activate failed: ${t.message}")
+                            fallbackToAuto(DesignR.string.rofgha_free_mix_failed)
+                            return@launch
+                        }
+                    }
+                    selectedProtocol = MainDesign.Protocol.FreeMix
+                    design?.setProtocolSelected(MainDesign.Protocol.FreeMix)
+                    setAutoPrefFreeMix(true)
+                    if (vpnState == MainDesign.ConnectionState.Connected ||
+                        vpnState == MainDesign.ConnectionState.Verifying
+                    ) {
+                        restartVerification()
+                    }
+                    return@launch
+                }
+
+                // ---- WARP-based chips: make sure Rofgha WARP is the active profile ----
+                if (!isWarpProfileActive()) {
+                    if (!activateWarpProfile()) {
+                        fallbackToAuto(DesignR.string.rofgha_protocol_fallback_auto)
+                        return@launch
+                    }
+                }
+                val topology = awaitProfileTopology(false, TOPOLOGY_TIMEOUT_MS + PROFILE_SWITCH_TIMEOUT_MS)
                 if (topology == null || !topology.isUsable) {
                     selectedProtocol = protocol
                     design?.setProtocolSelected(protocol)
@@ -599,25 +727,280 @@ class MainActivity : BaseActivity<MainDesign>() {
         if (vpnState == MainDesign.ConnectionState.Connected ||
             vpnState == MainDesign.ConnectionState.Verifying
         ) {
+            if (!isWarpProfileActive()) {
+                activateWarpProfile()
+            }
             preferCurrentSelectionOnce = true
             restartVerification()
         }
     }
 
-    private suspend fun awaitTopology(timeoutMs: Long): RofghaTopology? {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        var last: RofghaTopology? = null
-        while (true) {
-            val topology = try {
-                withClash { RofghaTopology.load(this) }
+    // ---------------- Profile helpers (Rofgha WARP + Rofgha Free Mix) ----------------
+
+    private fun isFreeMixProfile(profile: Profile): Boolean {
+        return profile.name == FREE_MIX_PROFILE_NAME
+    }
+
+    private suspend fun isWarpProfileActive(): Boolean {
+        return try {
+            val active = withProfile { queryActive() } ?: return false
+            isDefaultProfile(active) && active.imported
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Switches the active profile back to Rofgha WARP (importing it first if needed). */
+    private suspend fun activateWarpProfile(): Boolean {
+        return try {
+            val profiles = withProfile { queryAll() }
+            var warp = profiles.firstOrNull { isDefaultProfile(it) }
+            if (warp == null || !warp.imported) {
+                val importReady = tryImportDefaultProfileLocked()
+                if (!importReady) return false
+                warp = withProfile { queryAll() }.firstOrNull { isDefaultProfile(it) }
+                if (warp == null || !warp.imported) return false
+            }
+            withProfile { setActive(warp) }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w("Rofgha activate WARP failed: ${t.message}", t)
+            false
+        }
+    }
+
+    /**
+     * Ensures the public free-config mix profile (`Rofgha Free Mix`) exists, is imported and is
+     * fresh. Tries every verified backup subscription URL in order; returns null when all fail
+     * (callers fall back to Rofgha WARP).
+     */
+    private suspend fun ensureFreeMixProfile(forceRefresh: Boolean = false): Profile? {
+        return profileMutex.withLock {
+            try {
+                val profiles = withProfile { queryAll() }
+                val existing = profiles.firstOrNull { isFreeMixProfile(it) }
+                if (existing != null && existing.imported && !forceRefresh && existing.source in FREE_MIX_URLS) {
+                    return@withLock existing
+                }
+
+                var uuid: UUID? = existing?.uuid
+
+                for (url in FREE_MIX_URLS) {
+                    try {
+                        if (uuid == null) {
+                            uuid = withProfile {
+                                create(Profile.Type.Url, FREE_MIX_PROFILE_NAME, url)
+                            }
+                        } else {
+                            val patchUuid = uuid!!
+                            withProfile {
+                                patch(
+                                    patchUuid,
+                                    FREE_MIX_PROFILE_NAME,
+                                    url,
+                                    0L,
+                                    existing?.ageSecretKey
+                                )
+                            }
+                        }
+
+                        val pendingUuid = uuid
+                        if (pendingUuid == null) continue
+                        val committed = try {
+                            withProfile {
+                                commit(pendingUuid, IFetchObserver { })
+                            }
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Log.w("Rofgha Free Mix commit failed ($url): ${t.message}")
+                            false
+                        }
+
+                        if (committed) {
+                            val updated = withProfile { queryByUUID(pendingUuid) }
+                            if (updated != null && updated.imported) {
+                                Log.i("Rofgha Free Mix ready from $url (${updated.name})")
+                                return@withLock updated
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.w("Rofgha Free Mix url failed ($url): ${t.message}")
+                    }
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("Rofgha Free Mix ensure failed: ${t.message}")
+                null
+            }
+        }
+    }
+
+    /** Imports Rofgha WARP if it does not exist yet (used when switching profiles live). */
+    private suspend fun tryImportDefaultProfileLocked(): Boolean {
+        return try {
+            withProfile {
+                val profiles = queryAll()
+                val existing = profiles.firstOrNull { isDefaultProfile(it) }
+                val uuid = if (existing == null) {
+                    create(Profile.Type.Url, DEFAULT_PROFILE_NAME, DEFAULT_SUBSCRIPTION_URL)
+                } else {
+                    if (existing.imported) return@withProfile true
+                    patch(existing.uuid, DEFAULT_PROFILE_NAME, DEFAULT_SUBSCRIPTION_URL, 0L, existing.ageSecretKey)
+                    existing.uuid
+                }
+                try {
+                    commit(uuid, IFetchObserver { })
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w("Rofgha WARP import failed: ${t.message}")
+                    false
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.w("Rofgha WARP import error: ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * Makes the profile required by the selected chip active & imported before the VPN service
+     * starts. Returns false when the caller should abort (e.g. WARP is still downloading).
+     */
+    private suspend fun prepareProfileForConnect(): Boolean {
+        if (selectedProtocol == MainDesign.Protocol.FreeMix) {
+            val fm = ensureFreeMixProfile()
+            if (fm == null) {
+                selectedProtocol = MainDesign.Protocol.Auto
+                saveSelectedProtocol(selectedProtocol)
+                setAutoPrefFreeMix(false)
+                design?.setProtocolSelected(MainDesign.Protocol.Auto)
+                design?.showToast(DesignR.string.rofgha_free_mix_failed, ToastDuration.Long)
+            } else {
+                val active = try {
+                    withProfile { queryActive() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (active?.uuid != fm.uuid || !active.imported) {
+                    try {
+                        withProfile { setActive(fm) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.w("Rofgha Free Mix activate failed: ${t.message}")
+                        selectedProtocol = MainDesign.Protocol.Auto
+                        saveSelectedProtocol(selectedProtocol)
+                        design?.setProtocolSelected(MainDesign.Protocol.Auto)
+                        design?.showToast(DesignR.string.rofgha_free_mix_failed, ToastDuration.Long)
+                    }
+                }
+                if (selectedProtocol == MainDesign.Protocol.FreeMix) return true
+            }
+        }
+
+        // ⚡ خودکار previously landed on Free Mix: keep using it if it is still there.
+        if (selectedProtocol == MainDesign.Protocol.Auto && isAutoPrefFreeMix()) {
+            val fm = try {
+                withProfile { queryAll() }.firstOrNull { isFreeMixProfile(it) && it.imported }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
                 null
             }
-            if (topology != null) {
+            if (fm != null) {
+                val active = try {
+                    withProfile { queryActive() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (active?.uuid != fm.uuid || !active.imported) {
+                    try {
+                        withProfile { setActive(fm) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                    }
+                }
+                return true
+            } else {
+                setAutoPrefFreeMix(false)
+            }
+        }
+
+        // WARP-based protocols (Auto / AmneziaWG / MASQUE / VPN Gate / WARP-in-WARP)
+        val profiles = try {
+            withProfile { queryAll() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val warp = profiles.firstOrNull { isDefaultProfile(it) && it.imported }
+        if (warp == null) {
+            design?.showToast(DesignR.string.rofgha_importing, ToastDuration.Long)
+            this@MainActivity.launch { refreshDefaultProfile() }
+            return false
+        }
+        val active = try {
+            withProfile { queryActive() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (active?.uuid != warp.uuid || !active.imported) {
+            try {
+                withProfile { setActive(warp) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("Rofgha WARP activate failed: ${t.message}")
+            }
+        }
+        return true
+    }
+
+    private suspend fun loadTopologyOnce(): RofghaTopology? {
+        return try {
+            withClash { RofghaTopology.load(this) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Waits until the core reports a usable topology of the expected profile kind
+     * (wantFreeMix = free mix profile, false = Rofgha WARP). Falls back to the last usable
+     * topology on timeout so a missing carrier node never blocks a real connection.
+     */
+    private suspend fun awaitProfileTopology(wantFreeMix: Boolean, timeoutMs: Long): RofghaTopology? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var last: RofghaTopology? = null
+        while (true) {
+            val topology = loadTopologyOnce()
+            if (topology != null && topology.isUsable) {
                 last = topology
-                if (topology.isUsable) return topology
+                if (topology.looksLikeFreeMixProfile() == wantFreeMix) return topology
             }
             if (SystemClock.elapsedRealtime() >= deadline || !isActive) return last
             delay(350L)
@@ -625,29 +1008,26 @@ class MainActivity : BaseActivity<MainDesign>() {
     }
 
     private suspend fun refreshTopology(fallback: RofghaTopology): RofghaTopology {
-        val topology = try {
-            withClash { RofghaTopology.load(this) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Throwable) {
-            null
-        }
+        val topology = loadTopologyOnce()
         return if (topology != null && topology.isUsable) topology else fallback
     }
 
     /**
      * ⚡ خودکار: tries the real methods of the active subscription one after another
-     * (AmneziaWG → MASQUE → VPN Gate ×2 → WARP-in-WARP) and stops at the first one whose
-     * traffic really leaves through a non-Iran exit. The status pill shows the current test.
+     * (AmneziaWG → MASQUE → VPN Gate ×2 → WARP-in-WARP). A non-Iran exit is preferred, but an
+     * Iranian (WARP) exit or a passing generate_204 is accepted too — the user must not be left
+     * disconnected when data actually flows. Only if every WARP stage fails completely does it
+     * fall back to the public free-config mix profile (VLESS / Trojan / SS / Hysteria2).
      */
-    private suspend fun runAutoCycle(initialTopology: RofghaTopology): Boolean {
+    private suspend fun runAutoCycle(initialTopology: RofghaTopology, allowFreeMixFallback: Boolean = true) {
         val failedNodes = mutableSetOf<String>()
         val failedLandings = mutableSetOf<String>()
-        var iranBlocked = false
         var attempted = 0
+        var iranPlan: SelectionPlan? = null
+        var iranInfo: RofghaProbe.ExitInfo? = null
 
         for (stage in AUTO_STAGES) {
-            if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return iranBlocked
+            if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return
 
             val topology = refreshTopology(initialTopology)
             val plan = buildAutoPlan(topology, stage, failedNodes, failedLandings) ?: continue
@@ -665,20 +1045,205 @@ class MainActivity : BaseActivity<MainDesign>() {
             delay(350L)
 
             val window = if (attempted == 1) FIRST_PROBE_WINDOW_MS else NEXT_PROBE_WINDOW_MS
-            when (verifyWindow(window)) {
-                VerifyOutcome.Verified -> return false
-                VerifyOutcome.BlockedIran -> {
-                    iranBlocked = true
+            when (val r = probeStage(window)) {
+                is StageProbe.NonIran -> {
+                    setAutoPrefFreeMix(false)
+                    connectFromStage(r)
+                    return
+                }
+                is StageProbe.IranOrAlive -> {
+                    if (iranPlan == null) {
+                        iranPlan = plan
+                        iranInfo = r.info
+                    }
                     markFailed(topology, plan, failedNodes, failedLandings)
                 }
-                VerifyOutcome.NoResponse -> markFailed(topology, plan, failedNodes, failedLandings)
+                StageProbe.None -> markFailed(topology, plan, failedNodes, failedLandings)
             }
         }
 
         if (attempted == 0) {
             Log.w("Rofgha auto: no usable protocol node found in the active profile")
         }
-        return iranBlocked
+
+        if (iranPlan != null && isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+            // No non-Iran exit was found, but traffic really flows through one of the WARP
+            // methods: go back to it and connect (badge shows 🇮🇷 IR (CF WARP) honestly).
+            Log.i("Rofgha auto: accepting Iran/alive candidate ${iranPlan.label}")
+            val topology = refreshTopology(initialTopology)
+            applySelection(topology, iranPlan)
+            delay(400L)
+            setAutoPrefFreeMix(false)
+            connectFromStage(StageProbe.IranOrAlive(iranInfo))
+            return
+        }
+
+        if (allowFreeMixFallback && isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+            tryFreeMixFallback()
+        }
+    }
+
+    /** Switches to the public free-config mix profile and runs its node cycle. */
+    private suspend fun tryFreeMixFallback(): Boolean {
+        if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return false
+        Log.i("Rofgha auto: WARP methods failed -> trying Rofgha Free Mix")
+        design?.setVerifyingLabel("VLESS / V2Ray")
+        val fm = ensureFreeMixProfile() ?: return false
+        val active = try {
+            withProfile { queryActive() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (active?.uuid != fm.uuid || !active.imported) {
+            try {
+                withProfile { setActive(fm) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.w("Rofgha Free Mix activate failed: ${t.message}")
+                return false
+            }
+        }
+        val topology = awaitProfileTopology(true, PROFILE_SWITCH_TIMEOUT_MS + TOPOLOGY_TIMEOUT_MS)
+        if (topology == null || !topology.isUsable || !topology.looksLikeFreeMixProfile()) {
+            Log.w("Rofgha Free Mix topology unavailable")
+            restoreWarpProfileAfterFreeMix()
+            return false
+        }
+        val ok = runFreeMixCycle(topology)
+        if (!ok) {
+            restoreWarpProfileAfterFreeMix()
+        }
+        return ok
+    }
+
+    private suspend fun restoreWarpProfileAfterFreeMix() {
+        try {
+            activateWarpProfile()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun buildFreeMixPlans(topology: RofghaTopology): List<SelectionPlan> {
+        val main = topology.mainGroup ?: return emptyList()
+        val label = FREE_MIX_LABEL
+        val out = mutableListOf<SelectionPlan>()
+        topology.autoGroup?.let { out.add(SelectionPlan(label, it, null)) }
+        val nodes = topology.nodesOf(main)
+            .filter { !it.isGroup && !topology.isSpecialNode(it) }
+            .sortedWith(compareBy({ if (it.delay > 0) 0 else 1 }, { it.delay }))
+        for (node in nodes) {
+            if (out.size >= FREE_MIX_MAX_ATTEMPTS) break
+            out.add(SelectionPlan(label, node.name, null))
+        }
+        return out
+    }
+
+    /**
+     * Tries the free mix profile: its url-test group first, then up to a few fastest nodes.
+     * Same acceptance rules as the WARP cycle: non-Iran first, IR/alive accepted.
+     */
+    private suspend fun runFreeMixCycle(initialTopology: RofghaTopology): Boolean {
+        val plans = buildFreeMixPlans(initialTopology)
+        if (plans.isEmpty()) {
+            Log.w("Rofgha Free Mix: no selectable nodes in profile")
+            return false
+        }
+
+        var iranPlan: SelectionPlan? = null
+        var iranInfo: RofghaProbe.ExitInfo? = null
+        var attempted = 0
+
+        for (plan in plans) {
+            if (!isActive || vpnState != MainDesign.ConnectionState.Verifying) return false
+            val target = plan.mainTarget ?: continue
+            val topology = refreshTopology(initialTopology)
+            val exists = target == topology.autoGroup ||
+                topology.nodesOf(topology.mainGroup).any { it.name == target }
+            if (!exists) continue
+            design?.setVerifyingLabel(plan.label)
+            val applied = applySelection(topology, SelectionPlan(plan.label, target, null))
+            if (!applied) continue
+            attempted++
+            Log.i("Rofgha Free Mix: testing $target")
+            delay(350L)
+            val window = if (attempted == 1) FREE_MIX_FIRST_WINDOW_MS else FREE_MIX_NEXT_WINDOW_MS
+            when (val r = probeStage(window)) {
+                is StageProbe.NonIran -> {
+                    setAutoPrefFreeMix(true)
+                    connectFromStage(r)
+                    return true
+                }
+                is StageProbe.IranOrAlive -> {
+                    if (iranPlan == null) {
+                        iranPlan = SelectionPlan(plan.label, target, null)
+                        iranInfo = r.info
+                    }
+                }
+                StageProbe.None -> Unit
+            }
+        }
+
+        if (iranPlan != null && isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+            val topology = refreshTopology(initialTopology)
+            applySelection(topology, iranPlan)
+            delay(400L)
+            setAutoPrefFreeMix(true)
+            connectFromStage(StageProbe.IranOrAlive(iranInfo))
+            return true
+        }
+        return false
+    }
+
+    private suspend fun probeRound(timeoutMs: Long): StageProbe {
+        val result = withContext(Dispatchers.IO) { RofghaProbe.probeExitInfo(timeoutMs) }
+        return when (result) {
+            is RofghaProbe.ProbeResult.Exit -> {
+                if (result.info.isIran) StageProbe.IranOrAlive(result.info) else StageProbe.NonIran(result.info)
+            }
+            RofghaProbe.ProbeResult.NoResponse -> {
+                val alive = withContext(Dispatchers.IO) { RofghaProbe.probeTunnelAlive(2000L) }
+                if (alive) StageProbe.IranOrAlive(null) else StageProbe.None
+            }
+        }
+    }
+
+    /** Probes one candidate for up to [windowMs]; returns the first valid result. */
+    private suspend fun probeStage(windowMs: Long): StageProbe {
+        val deadline = SystemClock.elapsedRealtime() + windowMs
+        while (isActive && vpnState == MainDesign.ConnectionState.Verifying) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) break
+            when (val r = probeRound(remaining.coerceAtMost(RofghaProbe.ROUND_TIMEOUT_MS))) {
+                is StageProbe.NonIran -> return r
+                is StageProbe.IranOrAlive -> return r
+                StageProbe.None -> delay(250L)
+            }
+        }
+        return StageProbe.None
+    }
+
+    private suspend fun connectFromStage(r: StageProbe) {
+        when (r) {
+            is StageProbe.NonIran -> {
+                val ping = withContext(Dispatchers.IO) { RofghaProbe.measurePingMs() } ?: r.info.elapsedMs
+                onVerified(r.info, ping)
+            }
+            is StageProbe.IranOrAlive -> {
+                val ping = withContext(Dispatchers.IO) { RofghaProbe.measurePingMs() }
+                    ?: (r.info?.elapsedMs ?: 1)
+                if (r.info != null) {
+                    onVerified(r.info, ping)
+                } else {
+                    onVerifiedTunnelOnly(ping)
+                }
+            }
+            StageProbe.None -> Unit
+        }
     }
 
     private fun buildAutoPlan(
@@ -746,6 +1311,8 @@ class MainActivity : BaseActivity<MainDesign>() {
                 val landing = topology.pickLanding()
                 SelectionPlan("WARP-in-WARP", carrier, landing ?: main)
             }
+            // Handled by the dedicated Free Mix cycle (runFreeMixCycle) on its own profile.
+            MainDesign.Protocol.FreeMix -> null
         }
     }
 
@@ -823,57 +1390,6 @@ class MainActivity : BaseActivity<MainDesign>() {
         ok
     }
 
-    private suspend fun probeRound(timeoutMs: Long): VerifyOutcome {
-        val result = withContext(Dispatchers.IO) { RofghaProbe.probeExitInfo(timeoutMs) }
-        return when (result) {
-            is RofghaProbe.ProbeResult.Exit -> {
-                val pingMs = withContext(Dispatchers.IO) { RofghaProbe.measurePingMs() }
-                    ?: result.info.elapsedMs
-                onVerified(result.info, pingMs)
-                VerifyOutcome.Verified
-            }
-            is RofghaProbe.ProbeResult.BlockedIran -> VerifyOutcome.BlockedIran
-            RofghaProbe.ProbeResult.NoResponse -> VerifyOutcome.NoResponse
-        }
-    }
-
-    /**
-     * Probes real traffic for up to [windowMs]. Returns Verified the moment a non-Iran exit
-     * answers; BlockedIran after two consecutive Iranian exits; otherwise NoResponse.
-     */
-    private suspend fun verifyWindow(windowMs: Long): VerifyOutcome {
-        val deadline = SystemClock.elapsedRealtime() + windowMs
-        var iranStreak = 0
-        var pastIran = false
-        var round = 0
-
-        while (isActive && vpnState == MainDesign.ConnectionState.Verifying) {
-            val remaining = deadline - SystemClock.elapsedRealtime()
-            if (remaining <= 0L) break
-            val roundTimeout = remaining.coerceAtMost(RofghaProbe.ROUND_TIMEOUT_MS)
-
-            when (probeRound(roundTimeout)) {
-                VerifyOutcome.Verified -> return VerifyOutcome.Verified
-                VerifyOutcome.BlockedIran -> {
-                    pastIran = true
-                    iranStreak++
-                    if (iranStreak >= 2) return VerifyOutcome.BlockedIran
-                    delay(400L)
-                }
-                VerifyOutcome.NoResponse -> {
-                    delay(250L)
-                    val left = deadline - SystemClock.elapsedRealtime()
-                    if (round == 0 && left > 2500L) {
-                        // Warm a freshly switched path with the tiny 204 checks before one retry.
-                        withContext(Dispatchers.IO) { RofghaProbe.probeTunnelAlive(2000L) }
-                    }
-                }
-            }
-            round++
-        }
-        return if (pastIran) VerifyOutcome.BlockedIran else VerifyOutcome.NoResponse
-    }
-
     // ---------------- Saved chip preference ----------------
 
     private fun loadSavedProtocol(): MainDesign.Protocol {
@@ -898,6 +1414,25 @@ class MainActivity : BaseActivity<MainDesign>() {
             getSharedPreferences(PROTOCOL_PREFS, MODE_PRIVATE)
                 .edit()
                 .putString(PROTOCOL_KEY, protocol.name)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Remembers whether ⚡ خودکار last succeeded on the free mix profile. */
+    private fun isAutoPrefFreeMix(): Boolean {
+        return try {
+            getSharedPreferences(PROTOCOL_PREFS, MODE_PRIVATE).getBoolean(PREF_AUTO_FREE_MIX, false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun setAutoPrefFreeMix(freeMix: Boolean) {
+        try {
+            getSharedPreferences(PROTOCOL_PREFS, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_AUTO_FREE_MIX, freeMix)
                 .apply()
         } catch (_: Throwable) {
         }
@@ -1044,7 +1579,11 @@ class MainActivity : BaseActivity<MainDesign>() {
                     try {
                         withProfile {
                             val updated = queryByUUID(uuid)
-                            if (updated != null && updated.imported && !updated.active) {
+                            val currentActive = queryActive()
+                            // Do not steal the active profile from Rofgha Free Mix; only take
+                            // over when nothing is active yet or WARP is already the active one.
+                            val mayTakeOver = currentActive == null || isDefaultProfile(currentActive)
+                            if (updated != null && updated.imported && !updated.active && mayTakeOver) {
                                 setActive(updated)
                             }
                         }
@@ -1079,6 +1618,19 @@ class MainActivity : BaseActivity<MainDesign>() {
                     currentDesign?.setUpdateStep(2, MainDesign.StepState.Done)
                 } else if (!lastSawVerifying) {
                     currentDesign?.setUpdateStep(2, MainDesign.StepState.Done)
+                }
+                // Refresh the optional free-config backup profile too — only when the user
+                // already has it imported; a failure here never fails the WARP update.
+                try {
+                    val hasFreeMix = withProfile { queryAll() }.any { isFreeMixProfile(it) && it.imported }
+                    if (hasFreeMix) {
+                        val refreshed = ensureFreeMixProfile(forceRefresh = true)
+                        if (refreshed == null) Log.w("Rofgha Free Mix refresh failed; keeping old profile")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.w("Rofgha Free Mix refresh error: ${t.message}")
                 }
                 currentDesign?.setUpdateStep(3, MainDesign.StepState.Done, progress = 100)
                 currentDesign?.finishUpdate(true)
@@ -1214,16 +1766,36 @@ class MainActivity : BaseActivity<MainDesign>() {
             "https://notes-sync-edge.notes-sync-1492.workers.dev/sub?token=208acd36e8b8909997aebf8400fe6f75"
         const val TELEGRAM_SUPPORT_URL = "https://t.me/rofaghavpn"
 
+        // Rofgha VPN v2.1.0 — second, backup profile with public free configs
+        // (VLESS / Trojan / Shadowsocks / VMess / Hysteria2) as a Clash (mihomo) YAML.
+        // Both URLs were verified HTTP 200 and valid mihomo YAML on 2026-12-27:
+        //   • ripaojiedian/freenode  (26 nodes: 15 vless, 6 anytls, 2 trojan, 2 vmess, 1 ss — compact)
+        //   • ermaozi/get_subscribe  (598 nodes: ss, vless, hysteria2, trojan, vmess, hysteria — full mix)
+        // The jsDelivr mirrors are tried after the raw.githubusercontent.com originals.
+        const val FREE_MIX_PROFILE_NAME = "Rofgha Free Mix"
+        const val FREE_MIX_LABEL = "VLESS / V2Ray"
+        val FREE_MIX_URLS = listOf(
+            "https://raw.githubusercontent.com/ripaojiedian/freenode/main/clash",
+            "https://cdn.jsdelivr.net/gh/ripaojiedian/freenode@main/clash",
+            "https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/clash.yml",
+            "https://cdn.jsdelivr.net/gh/ermaozi/get_subscribe@main/subscribe/clash.yml"
+        )
+
         private const val PROTOCOL_PREFS = "rofgha_protocol"
         private const val PROTOCOL_KEY = "selected"
+        private const val PREF_AUTO_FREE_MIX = "auto_free_mix"
 
         private const val CONNECT_TIMEOUT_MS = 22_000L
         private const val VERIFY_START_TIMEOUT_MS = 20_000L
         private const val TOPOLOGY_TIMEOUT_MS = 8_000L
+        private const val PROFILE_SWITCH_TIMEOUT_MS = 8_000L
         private const val QUICK_CURRENT_WINDOW_MS = 4_000L
         private const val EXPLICIT_PROBE_WINDOW_MS = 12_000L
         private const val FIRST_PROBE_WINDOW_MS = 13_000L
         private const val NEXT_PROBE_WINDOW_MS = 9_000L
+        private const val FREE_MIX_FIRST_WINDOW_MS = 10_000L
+        private const val FREE_MIX_NEXT_WINDOW_MS = 7_000L
+        private const val FREE_MIX_MAX_ATTEMPTS = 4
         private const val PING_INTERVAL_MS = 9_000L
 
         private val AUTO_STAGES = listOf(

@@ -1,6 +1,7 @@
 package com.github.kr328.clash.design.view
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
@@ -8,6 +9,8 @@ import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
+import androidx.core.content.ContextCompat
+import com.github.kr328.clash.design.R
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.random.Random
@@ -32,10 +35,25 @@ class RofghaBackdropView @JvmOverloads constructor(
 
     private fun dp(value: Float): Float = value * density
 
-    private val auroraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 150 }
-    private val shimmerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = 120 }
-    private val crenelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xBFEFD291.toInt() }
-    private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFEFD291.toInt() }
+    /** Automatic day / night palette (v2.1.0). */
+    private val isNight: Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+
+    private fun themed(colorRes: Int, fallback: Int): Int = try {
+        ContextCompat.getColor(context, colorRes)
+    } catch (_: Throwable) {
+        fallback
+    }
+
+    private val auroraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = if (isNight) 150 else 120 }
+    private val shimmerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = if (isNight) 120 else 90 }
+    private val crenelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = themed(R.color.rofgha_crenel, if (isNight) 0xBFEFD291.toInt() else 0x66A5844A)
+    }
+    private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = themed(R.color.rofgha_star, if (isNight) 0xFFEFD291.toInt() else 0x59A5844A)
+    }
 
     private var auroraCyan: RadialGradient? = null
     private var auroraViolet: RadialGradient? = null
@@ -90,7 +108,8 @@ class RofghaBackdropView @JvmOverloads constructor(
             val r1 = w * 0.58f
             auroraCyan = RadialGradient(
                 0f, 0f, r1,
-                intArrayOf(0x5922F2D1.toInt(), 0x0022F2D1),
+                if (isNight) intArrayOf(0x5922F2D1.toInt(), 0x0022F2D1)
+                else intArrayOf(0x2E13A39B, 0x0013A39B),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
@@ -98,7 +117,8 @@ class RofghaBackdropView @JvmOverloads constructor(
             val r2 = w * 0.50f
             auroraViolet = RadialGradient(
                 0f, 0f, r2,
-                intArrayOf(0x528A5CFF, 0x008A5CFF),
+                if (isNight) intArrayOf(0x528A5CFF, 0x008A5CFF)
+                else intArrayOf(0x1F6A48C7, 0x006A48C7),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
@@ -106,7 +126,8 @@ class RofghaBackdropView @JvmOverloads constructor(
             val r3 = w * 0.44f
             auroraGold = RadialGradient(
                 0f, 0f, r3,
-                intArrayOf(0x33F0CF80, 0x00F0CF80),
+                if (isNight) intArrayOf(0x33F0CF80, 0x00F0CF80)
+                else intArrayOf(0x33A87A1E, 0x00A87A1E),
                 floatArrayOf(0f, 1f),
                 Shader.TileMode.CLAMP
             )
@@ -114,7 +135,8 @@ class RofghaBackdropView @JvmOverloads constructor(
             val band = w * 0.55f
             shimmerShader = LinearGradient(
                 0f, 0f, band, 0f,
-                intArrayOf(0x00F0CF80, 0x47F0CF80, 0x00F0CF80),
+                if (isNight) intArrayOf(0x00F0CF80, 0x47F0CF80, 0x00F0CF80)
+                else intArrayOf(0x00B8862B, 0x33B8862B, 0x00B8862B),
                 floatArrayOf(0f, 0.5f, 1f),
                 Shader.TileMode.CLAMP
             )
@@ -213,7 +235,8 @@ class RofghaBackdropView @JvmOverloads constructor(
             particleY[i] = y
 
             val twinkle = 0.45f + 0.55f * sin(timeSeconds * 1.8f + particlePhase[i])
-            val alpha = (particleAlpha[i] * twinkle * 255f).toInt().coerceIn(0, 255)
+            val dayScale = if (isNight) 1f else 0.55f
+            val alpha = (particleAlpha[i] * twinkle * dayScale * 255f).toInt().coerceIn(0, 255)
             if (alpha <= 2) continue
 
             starPaint.alpha = alpha
